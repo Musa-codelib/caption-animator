@@ -6,6 +6,18 @@ A free caption animator app, with smooth animations and professional presets ins
 
 ![Caption Animator UI](ui-screenshot.png)
 
+## Stack
+
+| Layer | Technology |
+| --- | --- |
+| **Frontend** | React 19, TypeScript |
+| **Build Tool** | Vite 8 |
+| **Styling** | Tailwind CSS + @tailwindcss/vite |
+| **Animation** | motion (Framer Motion) |
+| **Icons** | Lucide React |
+| **Video Export** | WebCodecs (VideoEncoder), MediaRecorder, webm-muxer |
+| **Runtime** | Browser-only (no backend required) |
+
 ## The Problem
 
 Everywhere we looked, creators reaching millions of views were using beautifully animated, polished captions — and almost all of them were built by hand in professional tools like After Effects or DaVinci Resolve. That takes real time, real skill and expensive software, while most captioning apps kept shipping the same generic, basic animations.
