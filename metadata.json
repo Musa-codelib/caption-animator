@@ -1,0 +1,6 @@
+{
+  "name": "Caption Animator",
+  "description": "Browser-only animated caption generator turning word-level transcripts into kinetic typography with live preview and transparent export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

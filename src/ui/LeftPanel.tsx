@@ -1,0 +1,1092 @@
+import React, { useRef, useState } from 'react';
+import {
+  Check,
+  Edit3,
+  FileText,
+  Film,
+  PenTool,
+  Sparkles,
+  Trash2,
+  Type,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  Chunk,
+  ChunkOptions,
+  DecorationType,
+  KeywordConfig,
+  KeywordsMap,
+  Word,
+} from '../engine/core';
+import { ASPECT_RATIOS, AspectRatioOption } from '../engine/demos';
+import { CaptionTemplate } from '../engine/templates';
+
+interface LeftPanelProps {
+  rawInput: string;
+  onRawInputChange: (value: string) => void;
+  onApplyRawInput: (text: string) => void;
+  inputError: string | null;
+  approximateTimings: boolean;
+  onLoadEnglishDemo: () => void;
+  onLoadArabicDemo: () => void;
+  aspectRatio: AspectRatioOption;
+  onAspectRatioChange: (ar: AspectRatioOption) => void;
+  chunkOptions: ChunkOptions;
+  onChunkOptionsChange: (next: ChunkOptions) => void;
+  chunks: Chunk[];
+  words: Word[];
+  template: CaptionTemplate;
+  keywords: KeywordsMap;
+  wordStylingEnabled: boolean;
+  onWordStylingEnabledChange: (enabled: boolean) => void;
+  scribbleAnimationsEnabled: boolean;
+  onScribbleAnimationsEnabledChange: (enabled: boolean) => void;
+  onAutoPickKeywords: () => void;
+  onClearKeywords: () => void;
+  onSetWordKeyword: (wordId: string, config: KeywordConfig | null) => void;
+  onUpdateWordText: (wordId: string, newText: string) => void;
+  activeWordId: string | null;
+  onSeek: (t: number) => void;
+  mediaInfo: { name: string; kind: 'audio' | 'video' } | null;
+  onUploadMedia: (file: File) => void;
+  onClearMedia: () => void;
+  showVideoBehind: boolean;
+  onShowVideoBehindChange: (show: boolean) => void;
+}
+
+const SCRIBBLE_TYPES: { id: DecorationType; label: string }[] = [
+  { id: 'underline', label: 'Underline' },
+  { id: 'circle', label: 'Circle' },
+  { id: 'marker', label: 'Marker' },
+  { id: 'arrow', label: 'Arrow' },
+  { id: 'strike', label: 'Strike' },
+  { id: 'dottedSwirl', label: 'Swirl' },
+];
+
+const QUICK_COLORS = ['#F59E0B', '#C81E1E', '#FFE600', '#38BDF8', '#4ADE80', '#A78BFA'];
+
+const WORD_LATIN_FONTS = [
+  { value: 'Anton', label: 'Anton (Display)', defaultWeight: 400 },
+  { value: 'Bebas Neue', label: 'Bebas Neue (Tall)', defaultWeight: 400 },
+  { value: 'Montserrat', label: 'Montserrat (Bold)', defaultWeight: 800 },
+  { value: 'Playfair Display', label: 'Playfair Display (Serif)', defaultWeight: 700 },
+  { value: 'Pacifico', label: 'Pacifico (Brush Script)', defaultWeight: 400 },
+  { value: 'Caveat', label: 'Caveat (Handwritten)', defaultWeight: 700 },
+  { value: 'JetBrains Mono', label: 'JetBrains Mono', defaultWeight: 700 },
+];
+
+function hasCustomWordStyle(kw?: KeywordConfig): boolean {
+  if (!kw) return false;
+  return (
+    kw.styleColor !== undefined ||
+    kw.styleFontLatin !== undefined ||
+    kw.styleScale !== undefined ||
+    kw.styleFontStyle !== undefined ||
+    kw.styleUppercase !== undefined
+  );
+}
+
+export const LeftPanel: React.FC<LeftPanelProps> = ({
+  rawInput,
+  onRawInputChange,
+  onApplyRawInput,
+  inputError,
+  approximateTimings,
+  onLoadEnglishDemo,
+  onLoadArabicDemo,
+  aspectRatio,
+  onAspectRatioChange,
+  chunkOptions,
+  onChunkOptionsChange,
+  chunks,
+  words,
+  template,
+  keywords,
+  wordStylingEnabled,
+  onWordStylingEnabledChange,
+  scribbleAnimationsEnabled,
+  onScribbleAnimationsEnabledChange,
+  onAutoPickKeywords,
+  onClearKeywords,
+  onSetWordKeyword,
+  onUpdateWordText,
+  activeWordId,
+  onSeek,
+  mediaInfo,
+  onUploadMedia,
+  onClearMedia,
+  showVideoBehind,
+  onShowVideoBehindChange,
+}) => {
+  const transcriptFileRef = useRef<HTMLInputElement | null>(null);
+  const mediaFileRef = useRef<HTMLInputElement | null>(null);
+  const [showPasteBox, setShowPasteBox] = useState(false);
+  const [selectedWordId, setSelectedWordId] = useState<string | null>(null);
+  const [editingWordId, setEditingWordId] = useState<string | null>(null);
+  const [editingValue, setEditingValue] = useState('');
+
+  const handleTranscriptFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    onRawInputChange(text);
+    onApplyRawInput(text);
+    setShowPasteBox(false);
+    e.target.value = '';
+  };
+
+  const handleMediaFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    onUploadMedia(file);
+    e.target.value = '';
+  };
+
+  const presetUsesKeywordStyle = Boolean(
+    template.keywordStyle?.enabled && template.keywordStyle.applyTo !== 'firstWord'
+  );
+  const presetUsesFirstWordStyle = Boolean(
+    template.keywordStyle?.enabled && template.keywordStyle.applyTo === 'firstWord'
+  );
+  const presetUsesKeywordScribble = template.decorations.some(
+    (d) => d.target === 'keywords'
+  );
+  const defaultScribbleRule = template.decorations.find((d) => d.target === 'keywords');
+
+  const isWordStyleOn = (word: Word, wordIdxInChunk: number): boolean => {
+    const kw = keywords[word.id];
+    if (kw?.wordStyleEnabled === false) return false;
+    if (presetUsesFirstWordStyle && wordIdxInChunk === 0) return true;
+    if (!kw) return false;
+    const enabledOnWord = kw.wordStyleEnabled ?? true;
+    return enabledOnWord && (presetUsesKeywordStyle || hasCustomWordStyle(kw));
+  };
+
+  const isScribbleOn = (word: Word): boolean => {
+    const kw = keywords[word.id];
+    if (!kw || kw.scribbleEnabled === false) return false;
+    return kw.followTemplate === false || presetUsesKeywordScribble;
+  };
+
+  const commitWordConfig = (
+    wordId: string,
+    wordIdxInChunk: number,
+    next: KeywordConfig
+  ) => {
+    const isFirstWordException =
+      presetUsesFirstWordStyle && wordIdxInChunk === 0 && next.wordStyleEnabled === false;
+    if (!next.wordStyleEnabled && !next.scribbleEnabled && !isFirstWordException) {
+      onSetWordKeyword(wordId, null);
+    } else {
+      onSetWordKeyword(wordId, next);
+    }
+  };
+
+  const toggleWordStyleForWord = (word: Word, wordIdxInChunk: number) => {
+    const currentlyOn = isWordStyleOn(word, wordIdxInChunk);
+    const existing = keywords[word.id];
+    const base: KeywordConfig = existing ?? {
+      wordStyleEnabled: false,
+      scribbleEnabled: false,
+      type: defaultScribbleRule?.type ?? 'underline',
+      color: defaultScribbleRule?.color ?? '#F59E0B',
+      followTemplate: Boolean(defaultScribbleRule),
+    };
+
+    if (currentlyOn) {
+      commitWordConfig(word.id, wordIdxInChunk, {
+        ...base,
+        wordStyleEnabled: false,
+      });
+    } else {
+      const needsDefaultOverride = !template.keywordStyle?.enabled && !hasCustomWordStyle(base);
+      const fallbackColor =
+        template.activeFill !== template.fill ? template.activeFill : '#F59E0B';
+      commitWordConfig(word.id, wordIdxInChunk, {
+        ...base,
+        wordStyleEnabled: true,
+        ...(needsDefaultOverride
+          ? {
+              styleColor: fallbackColor,
+              styleScale: 1.25,
+            }
+          : {}),
+      });
+    }
+  };
+
+  const toggleScribbleForWord = (word: Word, wordIdxInChunk: number) => {
+    const currentlyOn = isScribbleOn(word);
+    const existing = keywords[word.id];
+    const base: KeywordConfig = existing ?? {
+      wordStyleEnabled:
+        presetUsesFirstWordStyle && wordIdxInChunk === 0 ? true : false,
+      scribbleEnabled: false,
+      type: defaultScribbleRule?.type ?? 'underline',
+      color: defaultScribbleRule?.color ?? '#F59E0B',
+      followTemplate: Boolean(defaultScribbleRule),
+    };
+
+    if (currentlyOn) {
+      commitWordConfig(word.id, wordIdxInChunk, {
+        ...base,
+        scribbleEnabled: false,
+      });
+    } else {
+      commitWordConfig(word.id, wordIdxInChunk, {
+        ...base,
+        scribbleEnabled: true,
+        followTemplate: presetUsesKeywordScribble ? (existing?.followTemplate ?? true) : false,
+      });
+    }
+  };
+
+  const updateWordConfigPatch = (
+    word: Word,
+    wordIdxInChunk: number,
+    patch: Partial<KeywordConfig>
+  ) => {
+    const existing = keywords[word.id];
+    const base: KeywordConfig = existing ?? {
+      wordStyleEnabled: isWordStyleOn(word, wordIdxInChunk),
+      scribbleEnabled: isScribbleOn(word),
+      type: defaultScribbleRule?.type ?? 'underline',
+      color: defaultScribbleRule?.color ?? '#F59E0B',
+      followTemplate: presetUsesKeywordScribble,
+    };
+    commitWordConfig(word.id, wordIdxInChunk, { ...base, ...patch });
+  };
+
+  const startEditingWord = (word: Word, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setEditingWordId(word.id);
+    setEditingValue(word.text);
+    setSelectedWordId(null);
+  };
+
+  const commitWordEdit = (wordId: string) => {
+    if (editingValue.trim()) {
+      onUpdateWordText(wordId, editingValue.trim());
+    }
+    setEditingWordId(null);
+  };
+
+  const keywordCount = Object.keys(keywords).length;
+
+  return (
+    <aside className="w-full lg:w-[340px] xl:w-[360px] shrink-0 bg-[#10131A] border-b lg:border-b-0 lg:border-r border-white/10 flex flex-col lg:h-full overflow-hidden">
+      <div className="p-4 border-b border-white/10 space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-xs font-semibold text-slate-300 tracking-wide">
+            Transcript & Timing
+          </h2>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowPasteBox((v) => !v)}
+              className="px-2.5 py-1 text-xs font-medium text-slate-300 hover:text-white bg-white/5 hover:bg-white/10 rounded transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              {showPasteBox ? 'Hide Paste' : 'Paste'}
+            </button>
+            <button
+              type="button"
+              onClick={() => transcriptFileRef.current?.click()}
+              className="px-2.5 py-1 text-xs font-medium text-slate-300 hover:text-white bg-white/5 hover:bg-white/10 rounded transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              JSON / SRT
+            </button>
+            <input
+              ref={transcriptFileRef}
+              type="file"
+              accept=".json,.srt,.txt"
+              onChange={handleTranscriptFile}
+              className="hidden"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={onLoadEnglishDemo}
+            className="px-3 py-1.5 text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 rounded transition-colors whitespace-nowrap truncate"
+          >
+            Demo: English (30w)
+          </button>
+          <button
+            type="button"
+            onClick={onLoadArabicDemo}
+            className="px-3 py-1.5 text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 rounded transition-colors whitespace-nowrap truncate"
+          >
+            Demo: Arabic + EN
+          </button>
+        </div>
+
+        {showPasteBox && (
+          <div className="space-y-2 pt-1">
+            <textarea
+              value={rawInput}
+              onChange={(e) => onRawInputChange(e.target.value)}
+              rows={5}
+              spellCheck={false}
+              placeholder='Paste JSON [{word, start, end}], Whisper {segments: [{words}]}, or .srt...'
+              className="w-full rounded bg-[#090B0F] border border-white/15 p-2.5 text-xs font-mono-tabular text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowPasteBox(false)}
+                className="px-2.5 py-1 text-xs text-slate-400 hover:text-white transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onApplyRawInput(rawInput);
+                }}
+                className="px-3 py-1 text-xs font-semibold bg-amber-400 text-slate-950 rounded hover:bg-amber-300 transition-colors"
+              >
+                Apply Transcript
+              </button>
+            </div>
+          </div>
+        )}
+
+        {inputError && (
+          <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded px-2.5 py-2">
+            {inputError}
+          </div>
+        )}
+
+        {approximateTimings && (
+          <div className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded px-2.5 py-2">
+            SRT import: word timings were split evenly across each cue and are approximate.
+          </div>
+        )}
+      </div>
+
+      {/* Aspect Ratio & Media */}
+      <div className="p-4 border-b border-white/10 space-y-3">
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-300">Aspect Ratio</span>
+            <span className="font-mono-tabular text-slate-400">
+              {aspectRatio.width} × {aspectRatio.height}
+            </span>
+          </div>
+          <div className="grid grid-cols-4 gap-1 p-1 bg-[#090B0F] rounded border border-white/10">
+            {ASPECT_RATIOS.map((ar) => {
+              const active = ar.id === aspectRatio.id;
+              return (
+                <button
+                  key={ar.id}
+                  type="button"
+                  onClick={() => onAspectRatioChange(ar)}
+                  className={`py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-amber-400 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {ar.id}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-300">Audio / Video Media</span>
+            <div className="flex items-center gap-1.5">
+              {mediaInfo && (
+                <button
+                  type="button"
+                  onClick={onClearMedia}
+                  className="p-1 text-slate-400 hover:text-rose-400 rounded transition-colors"
+                  title="Remove media"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => mediaFileRef.current?.click()}
+                className="px-2.5 py-1 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 rounded transition-colors whitespace-nowrap flex items-center gap-1.5"
+              >
+                <Film className="w-3.5 h-3.5" />
+                {mediaInfo ? 'Replace' : 'Upload Media'}
+              </button>
+              <input
+                ref={mediaFileRef}
+                type="file"
+                accept="audio/*,video/*"
+                onChange={handleMediaFile}
+                className="hidden"
+              />
+            </div>
+          </div>
+
+          {mediaInfo && (
+            <div className="flex items-center justify-between gap-2 text-xs text-slate-300 bg-white/[0.03] border border-white/10 rounded px-2.5 py-1.5">
+              <span className="truncate">{mediaInfo.name}</span>
+              {mediaInfo.kind === 'video' && (
+                <label className="flex items-center gap-1.5 shrink-0 cursor-pointer select-none text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={showVideoBehind}
+                    onChange={(e) => onShowVideoBehindChange(e.target.checked)}
+                    className="accent-amber-400 rounded"
+                  />
+                  <span>Show behind</span>
+                </label>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Chunking Controls */}
+      <div className="p-4 border-b border-white/10 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold text-slate-300">Chunking</span>
+          <span className="text-xs font-mono-tabular text-slate-400">
+            {chunks.length} chunks · {words.length} words
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-x-3 gap-y-2.5">
+          <label className="space-y-1 text-xs">
+            <div className="flex justify-between text-slate-400">
+              <span>Max words</span>
+              <span className="font-mono-tabular text-slate-200">{chunkOptions.maxWords}</span>
+            </div>
+            <input
+              type="range"
+              min={1}
+              max={6}
+              step={1}
+              value={chunkOptions.maxWords}
+              onChange={(e) =>
+                onChunkOptionsChange({ ...chunkOptions, maxWords: Number(e.target.value) })
+              }
+              className="w-full"
+            />
+          </label>
+
+          <label className="space-y-1 text-xs">
+            <div className="flex justify-between text-slate-400">
+              <span>Max chars</span>
+              <span className="font-mono-tabular text-slate-200">{chunkOptions.maxChars}</span>
+            </div>
+            <input
+              type="range"
+              min={10}
+              max={40}
+              step={1}
+              value={chunkOptions.maxChars}
+              onChange={(e) =>
+                onChunkOptionsChange({ ...chunkOptions, maxChars: Number(e.target.value) })
+              }
+              className="w-full"
+            />
+          </label>
+
+          <label className="space-y-1 text-xs">
+            <div className="flex justify-between text-slate-400">
+              <span>Max gap (s)</span>
+              <span className="font-mono-tabular text-slate-200">
+                {chunkOptions.maxGapSec.toFixed(2)}s
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.1}
+              max={2.0}
+              step={0.05}
+              value={chunkOptions.maxGapSec}
+              onChange={(e) =>
+                onChunkOptionsChange({ ...chunkOptions, maxGapSec: Number(e.target.value) })
+              }
+              className="w-full"
+            />
+          </label>
+
+          <label className="flex items-center justify-between text-xs text-slate-300 cursor-pointer pt-3">
+            <span>Punctuation break</span>
+            <input
+              type="checkbox"
+              checked={chunkOptions.breakOnPunctuation}
+              onChange={(e) =>
+                onChunkOptionsChange({
+                  ...chunkOptions,
+                  breakOnPunctuation: e.target.checked,
+                })
+              }
+              className="accent-amber-400"
+            />
+          </label>
+        </div>
+      </div>
+
+      {/* Word Styling & Scribble Animations */}
+      <div className="px-4 py-2.5 border-b border-white/10 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-xs text-slate-300 font-medium">
+            Word Styling &amp; Scribbles{' '}
+            <span className="font-mono-tabular text-slate-400">({keywordCount})</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onAutoPickKeywords}
+              className="px-2.5 py-1 text-xs font-medium text-amber-300 bg-amber-400/10 hover:bg-amber-400/20 border border-amber-400/25 rounded transition-colors whitespace-nowrap flex items-center gap-1"
+            >
+              <Sparkles className="w-3 h-3" />
+              Auto-pick
+            </button>
+            {keywordCount > 0 && (
+              <button
+                type="button"
+                onClick={onClearKeywords}
+                className="px-2 py-1 text-xs text-slate-400 hover:text-white transition-colors whitespace-nowrap"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => onWordStylingEnabledChange(!wordStylingEnabled)}
+            className={`px-2.5 py-1.5 rounded border text-left transition-colors flex items-center justify-between gap-1.5 ${
+              wordStylingEnabled
+                ? 'border-amber-400/40 bg-amber-400/10 text-amber-200'
+                : 'border-white/10 bg-white/[0.03] text-slate-400 hover:text-white'
+            }`}
+            title="Toggle selective Word Styling (font, color, size)"
+          >
+            <span className="flex items-center gap-1.5 truncate">
+              <Type className="w-3 h-3 shrink-0" />
+              <span className="truncate">Word Styling</span>
+            </span>
+            <span className="text-[10px] font-semibold uppercase tracking-wide shrink-0">
+              {wordStylingEnabled ? 'On' : 'Off'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onScribbleAnimationsEnabledChange(!scribbleAnimationsEnabled)}
+            className={`px-2.5 py-1.5 rounded border text-left transition-colors flex items-center justify-between gap-1.5 ${
+              scribbleAnimationsEnabled
+                ? 'border-sky-400/40 bg-sky-400/10 text-sky-200'
+                : 'border-white/10 bg-white/[0.03] text-slate-400 hover:text-white'
+            }`}
+            title="Toggle Scribble Animations (underline, circle, marker, arrow)"
+          >
+            <span className="flex items-center gap-1.5 truncate">
+              <PenTool className="w-3 h-3 shrink-0" />
+              <span className="truncate">Scribbles</span>
+            </span>
+            <span className="text-[10px] font-semibold uppercase tracking-wide shrink-0">
+              {scribbleAnimationsEnabled ? 'On' : 'Off'}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3 space-y-2.5 min-h-[240px]">
+        {chunks.length === 0 ? (
+          <div className="text-xs text-slate-500 text-center py-8">
+            No transcript words loaded. Choose a demo or paste JSON/SRT.
+          </div>
+        ) : (
+          chunks.map((ch) => {
+            const selectedIdx = ch.words.findIndex((w) => w.id === selectedWordId);
+            const selectedWord = selectedIdx >= 0 ? ch.words[selectedIdx] : null;
+            const selectedKw = selectedWord ? keywords[selectedWord.id] : undefined;
+            const selWordStyleOn = selectedWord
+              ? isWordStyleOn(selectedWord, selectedIdx)
+              : false;
+            const selScribbleOn = selectedWord ? isScribbleOn(selectedWord) : false;
+
+            return (
+              <div
+                key={ch.id}
+                className="p-2.5 rounded bg-white/[0.025] border border-white/10 space-y-2"
+              >
+                <div className="flex items-center justify-between text-[11px] font-mono-tabular text-slate-400">
+                  <button
+                    type="button"
+                    onClick={() => onSeek(ch.start)}
+                    className="hover:text-amber-300 transition-colors"
+                  >
+                    {ch.start.toFixed(2)}s – {ch.end.toFixed(2)}s
+                  </button>
+                  <span>{ch.rtl ? 'RTL' : 'LTR'}</span>
+                </div>
+
+                <div
+                  dir={ch.rtl ? 'rtl' : 'ltr'}
+                  className="flex flex-wrap gap-1.5 relative"
+                >
+                  {ch.words.map((word, wordIdx) => {
+                    const kw = keywords[word.id];
+                    const wordStyleOn = isWordStyleOn(word, wordIdx);
+                    const scribbleOn = isScribbleOn(word);
+                    const hasAnyEffect = wordStyleOn || scribbleOn;
+                    const isActive = word.id === activeWordId;
+                    const isSelected = word.id === selectedWordId;
+                    const isEditing = editingWordId === word.id;
+
+                    const effectiveStyleColor =
+                      kw?.styleColor ?? template.keywordStyle?.fill ?? '#F59E0B';
+                    const effectiveScribbleColor =
+                      kw?.followTemplate !== false
+                        ? defaultScribbleRule?.color ?? kw?.color ?? '#F59E0B'
+                        : kw?.color ?? '#38BDF8';
+
+                    return (
+                      <div key={word.id} className="relative">
+                        {isEditing ? (
+                          <div className="flex items-center gap-1 bg-[#090B0F] border border-amber-400 rounded px-1.5 py-0.5">
+                            <input
+                              type="text"
+                              autoFocus
+                              dir={word.rtl ? 'rtl' : 'ltr'}
+                              value={editingValue}
+                              onChange={(e) => setEditingValue(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') commitWordEdit(word.id);
+                                if (e.key === 'Escape') setEditingWordId(null);
+                              }}
+                              className="w-24 bg-transparent text-xs text-white focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => commitWordEdit(word.id)}
+                              className="text-emerald-400 hover:text-emerald-300"
+                              aria-label="Save word"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <div
+                            className={`group flex items-center rounded border text-xs transition-colors ${
+                              isSelected
+                                ? 'border-amber-400 bg-amber-400/20 text-white'
+                                : isActive
+                                ? 'border-amber-400/80 bg-amber-400/15 text-amber-100'
+                                : hasAnyEffect
+                                ? 'border-amber-400/40 bg-amber-400/[0.08] text-slate-100'
+                                : 'border-white/10 bg-[#151923] text-slate-200 hover:border-white/25'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onSeek(word.start);
+                                setEditingWordId(null);
+                                setSelectedWordId((prev) =>
+                                  prev === word.id ? null : word.id
+                                );
+                              }}
+                              className="px-2 py-1 text-left"
+                              title="Click to inspect or edit Word Styling & Scribble Animation"
+                            >
+                              <span dir={word.rtl ? 'rtl' : 'ltr'}>{word.text}</span>
+                            </button>
+
+                            {wordStyleOn && wordStylingEnabled && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleWordStyleForWord(word, wordIdx);
+                                }}
+                                className="px-1 py-0.5 mr-0.5 rounded text-[10px] font-bold hover:bg-white/10 transition-colors"
+                                style={{ color: effectiveStyleColor }}
+                                title="Click to disable Word Styling on this word"
+                              >
+                                Aa
+                              </button>
+                            )}
+
+                            {scribbleOn && scribbleAnimationsEnabled && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleScribbleForWord(word, wordIdx);
+                                }}
+                                className="p-1 mr-0.5 rounded hover:bg-white/10 transition-colors"
+                                style={{ color: effectiveScribbleColor }}
+                                title="Click to disable Scribble Animation on this word"
+                              >
+                                <PenTool className="w-2.5 h-2.5" />
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={(e) => startEditingWord(word, e)}
+                              className="pr-1.5 pl-0.5 py-1 text-slate-500 hover:text-slate-200 opacity-70 group-hover:opacity-100 transition-opacity"
+                              title="Edit word spelling"
+                              aria-label={`Edit ${word.text}`}
+                            >
+                              <Edit3 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Inline Word Editor (Word Styling vs Scribble Animation) */}
+                {selectedWord && (
+                  <div
+                    dir="ltr"
+                    className="mt-2 p-2.5 rounded-md bg-[#0B0E14] border border-amber-400/35 space-y-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-white/10">
+                      <span className="font-semibold text-slate-100 truncate">
+                        Word: &ldquo;{selectedWord.text}&rdquo;
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedWordId(null)}
+                        className="text-slate-400 hover:text-white p-0.5"
+                        aria-label="Close word editor"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {/* Section A: Word Styling (Typography) */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-200 flex items-center gap-1.5">
+                          <Type className="w-3.5 h-3.5 text-amber-400" />
+                          Word Styling
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            toggleWordStyleForWord(selectedWord, selectedIdx)
+                          }
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors ${
+                            selWordStyleOn
+                              ? 'border-amber-400/50 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
+                              : 'border-white/15 bg-white/5 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {selWordStyleOn ? 'Enabled' : 'Disabled'}
+                        </button>
+                      </div>
+
+                      {selWordStyleOn && (
+                        <div className="space-y-2 pl-1 border-l-2 border-amber-400/30">
+                          {!wordStylingEnabled && (
+                            <div className="text-[11px] text-amber-300/90">
+                              Global Word Styling is currently Off above.
+                            </div>
+                          )}
+
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateWordConfigPatch(selectedWord, selectedIdx, {
+                                    wordStyleEnabled: true,
+                                    styleColor: undefined,
+                                  })
+                                }
+                                className={`px-1.5 py-0.5 rounded text-[10px] border transition-colors ${
+                                  selectedKw?.styleColor === undefined
+                                    ? 'border-amber-400 bg-amber-400/15 text-amber-200'
+                                    : 'border-white/15 bg-white/5 text-slate-400 hover:text-white'
+                                }`}
+                                title="Use preset Word Styling color"
+                              >
+                                Preset
+                              </button>
+                              {QUICK_COLORS.map((c) => (
+                                <button
+                                  key={c}
+                                  type="button"
+                                  onClick={() =>
+                                    updateWordConfigPatch(selectedWord, selectedIdx, {
+                                      wordStyleEnabled: true,
+                                      styleColor: c,
+                                    })
+                                  }
+                                  className={`w-4 h-4 rounded-sm border ${
+                                    selectedKw?.styleColor === c
+                                      ? 'border-white scale-110'
+                                      : 'border-white/20'
+                                  }`}
+                                  style={{ backgroundColor: c }}
+                                />
+                              ))}
+                            </div>
+                            <input
+                              type="color"
+                              value={
+                                selectedKw?.styleColor ??
+                                template.keywordStyle?.fill ??
+                                '#F59E0B'
+                              }
+                              onChange={(e) =>
+                                updateWordConfigPatch(selectedWord, selectedIdx, {
+                                  wordStyleEnabled: true,
+                                  styleColor: e.target.value,
+                                })
+                              }
+                              className="w-6 h-5 bg-transparent border-0 cursor-pointer"
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <label className="space-y-0.5">
+                              <span className="text-[11px] text-slate-400">Font</span>
+                              <select
+                                value={selectedKw?.styleFontLatin ?? ''}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (!val) {
+                                    updateWordConfigPatch(selectedWord, selectedIdx, {
+                                      wordStyleEnabled: true,
+                                      styleFontLatin: undefined,
+                                      styleFontWeight: undefined,
+                                    });
+                                  } else {
+                                    const found = WORD_LATIN_FONTS.find(
+                                      (f) => f.value === val
+                                    );
+                                    updateWordConfigPatch(selectedWord, selectedIdx, {
+                                      wordStyleEnabled: true,
+                                      styleFontLatin: val,
+                                      styleFontWeight: found ? found.defaultWeight : 700,
+                                    });
+                                  }
+                                }}
+                                className="w-full bg-[#090B0F] border border-white/15 rounded px-1.5 py-1 text-[11px] text-slate-200"
+                              >
+                                <option value="">Preset font</option>
+                                {WORD_LATIN_FONTS.map((f) => (
+                                  <option key={f.value} value={f.value}>
+                                    {f.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+
+                            <label className="space-y-0.5">
+                              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                                <span>Scale</span>
+                                <span className="font-mono-tabular text-slate-200">
+                                  {(
+                                    selectedKw?.styleScale ??
+                                    (template.keywordStyle?.enabled
+                                      ? template.keywordStyle.scale ?? 1
+                                      : 1)
+                                  ).toFixed(2)}
+                                  x
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={0.8}
+                                max={2.5}
+                                step={0.05}
+                                value={
+                                  selectedKw?.styleScale ??
+                                  (template.keywordStyle?.enabled
+                                    ? template.keywordStyle.scale ?? 1
+                                    : 1)
+                                }
+                                onChange={(e) =>
+                                  updateWordConfigPatch(selectedWord, selectedIdx, {
+                                    wordStyleEnabled: true,
+                                    styleScale: Number(e.target.value),
+                                  })
+                                }
+                                className="w-full"
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Section B: Scribble Animation */}
+                    <div className="space-y-2 pt-2 border-t border-white/10">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-200 flex items-center gap-1.5">
+                          <PenTool className="w-3.5 h-3.5 text-sky-400" />
+                          Scribble Animation
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            toggleScribbleForWord(selectedWord, selectedIdx)
+                          }
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors ${
+                            selScribbleOn
+                              ? 'border-sky-400/50 bg-sky-400/15 text-sky-200 hover:bg-sky-400/25'
+                              : 'border-white/15 bg-white/5 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {selScribbleOn ? 'Enabled' : 'Disabled'}
+                        </button>
+                      </div>
+
+                      {selScribbleOn && (
+                        <div className="space-y-2 pl-1 border-l-2 border-sky-400/30">
+                          {!scribbleAnimationsEnabled && (
+                            <div className="text-[11px] text-sky-300/90">
+                              Global Scribble Animations are currently Off above.
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-3 gap-1">
+                            {SCRIBBLE_TYPES.map((dt) => {
+                              const selected =
+                                selectedKw?.type === dt.id &&
+                                selectedKw?.followTemplate === false;
+                              return (
+                                <button
+                                  key={dt.id}
+                                  type="button"
+                                  onClick={() =>
+                                    updateWordConfigPatch(selectedWord, selectedIdx, {
+                                      scribbleEnabled: true,
+                                      type: dt.id,
+                                      color:
+                                        selectedKw?.color ||
+                                        defaultScribbleRule?.color ||
+                                        '#F59E0B',
+                                      followTemplate: false,
+                                    })
+                                  }
+                                  className={`px-1.5 py-1 rounded text-[11px] font-medium transition-colors ${
+                                    selected
+                                      ? 'bg-sky-400 text-slate-950'
+                                      : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                                  }`}
+                                >
+                                  {dt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1">
+                              {presetUsesKeywordScribble && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateWordConfigPatch(selectedWord, selectedIdx, {
+                                      scribbleEnabled: true,
+                                      followTemplate: true,
+                                    })
+                                  }
+                                  className={`px-1.5 py-0.5 rounded text-[10px] border transition-colors ${
+                                    selectedKw?.followTemplate !== false
+                                      ? 'border-sky-400 bg-sky-400/15 text-sky-200'
+                                      : 'border-white/15 bg-white/5 text-slate-400 hover:text-white'
+                                  }`}
+                                >
+                                  Preset
+                                </button>
+                              )}
+                              {QUICK_COLORS.map((c) => (
+                                <button
+                                  key={c}
+                                  type="button"
+                                  onClick={() =>
+                                    updateWordConfigPatch(selectedWord, selectedIdx, {
+                                      scribbleEnabled: true,
+                                      type:
+                                        selectedKw?.type ||
+                                        defaultScribbleRule?.type ||
+                                        'underline',
+                                      color: c,
+                                      followTemplate: false,
+                                    })
+                                  }
+                                  className={`w-4 h-4 rounded-sm border ${
+                                    selectedKw?.followTemplate === false &&
+                                    selectedKw?.color === c
+                                      ? 'border-white scale-110'
+                                      : 'border-white/20'
+                                  }`}
+                                  style={{ backgroundColor: c }}
+                                />
+                              ))}
+                            </div>
+                            <input
+                              type="color"
+                              value={
+                                selectedKw?.color ||
+                                defaultScribbleRule?.color ||
+                                '#F59E0B'
+                              }
+                              onChange={(e) =>
+                                updateWordConfigPatch(selectedWord, selectedIdx, {
+                                  scribbleEnabled: true,
+                                  type:
+                                    selectedKw?.type ||
+                                    defaultScribbleRule?.type ||
+                                    'underline',
+                                  color: e.target.value,
+                                  followTemplate: false,
+                                })
+                              }
+                              className="w-6 h-5 bg-transparent border-0 cursor-pointer"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {(selWordStyleOn || selScribbleOn) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          commitWordConfig(selectedWord.id, selectedIdx, {
+                            ...(selectedKw ?? {
+                              type: 'underline',
+                              color: '#F59E0B',
+                              followTemplate: true,
+                            }),
+                            wordStyleEnabled: false,
+                            scribbleEnabled: false,
+                          })
+                        }
+                        className="w-full py-1 text-[11px] font-medium text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 rounded transition-colors"
+                      >
+                        Disable both on this word
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+};
