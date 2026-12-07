@@ -22,7 +22,7 @@ Browser-only kinetic caption generator that turns word-level transcripts (`.json
 
 | Feature | Description |
 | --- | --- |
-| 22+ Presets | Expanded from 8 to 22+ professionally designed templates |
+| 15 Presets | Expanded from 8 to 15 professionally designed templates |
 | Keyword Glow | Optional luminous outer glow on highlighted words |
 | Editorial Stagger | Three-tier vertical layout forhero text effects |
 | Scribble Decorations | Underline, circle, marker, swirl, and arrow effects |
