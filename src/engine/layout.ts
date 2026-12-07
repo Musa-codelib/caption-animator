@@ -6,7 +6,7 @@
  * - Reserves room for active-word scale-up, rise offset, and activeBox padding.
  */
 
-import { Chunk, KeywordsMap, Word } from './core';
+import { Chunk, ChunkOptions, KeywordsMap, Word } from './core';
 import { clamp, easeOutCubic } from './ease';
 import { CaptionState, getCaptionState } from './state';
 import { CaptionTemplate, getPeakWordScale } from './templates';
@@ -53,6 +53,8 @@ export interface ChunkLayout {
   marginLeft: number;
   marginRight: number;
   allowedWidth: number;
+  centerX: number;
+  centerY: number;
   blockTop: number;
   blockBottom: number;
   words: WordLayout[];
@@ -450,11 +452,22 @@ export function layoutChunk(
   const safeBottom = H * 0.97 - risePad;
   const minCenterY = safeTop + totalBlockH / 2;
   const maxCenterY = safeBottom - totalBlockH / 2;
-  const desiredCenterY = template.yFrac * H;
+  const posOverride = template.chunkPositions?.[chunk.id];
+  const desiredYFrac = posOverride?.yFrac ?? template.yFrac;
+  const desiredXFrac = posOverride?.xFrac ?? template.xFrac ?? 0.5;
+  const desiredCenterY = desiredYFrac * H;
   const centerY =
     minCenterY <= maxCenterY
       ? clamp(desiredCenterY, minCenterY, maxCenterY)
       : H / 2;
+
+  const maxLineW = lineWidths.length > 0 ? Math.max(...lineWidths) : 0;
+  const minCenterX = marginLeft + maxLineW / 2;
+  const maxCenterX = marginRight - maxLineW / 2;
+  const chunkCenterX =
+    minCenterX <= maxCenterX
+      ? clamp(desiredXFrac * W, minCenterX, maxCenterX)
+      : W / 2;
 
   const blockTop = centerY - totalBlockH / 2;
   const wordLayouts: WordLayout[] = new Array(chunk.words.length);
@@ -471,20 +484,20 @@ export function layoutChunk(
 
     const lineWidth = lineWidths[lineIdx];
 
-    let lineLeft = W / 2 - lineWidth / 2;
+    let lineLeft = chunkCenterX - lineWidth / 2;
     if (tierLine.role === 'topStagger') {
       const alignRight =
         staggerAlign === 'topRight' || (staggerAlign === 'split' && chunk.rtl);
       const targetAnchor = alignRight
-        ? W / 2 + heroSpanW / 2 - lineWidth
-        : W / 2 - heroSpanW / 2;
+        ? chunkCenterX + heroSpanW / 2 - lineWidth
+        : chunkCenterX - heroSpanW / 2;
       lineLeft = clamp(targetAnchor, marginLeft, marginRight - lineWidth);
     } else if (tierLine.role === 'botStagger') {
       const alignLeft =
         staggerAlign === 'topLeft' || (staggerAlign === 'split' && chunk.rtl);
       const targetAnchor = alignLeft
-        ? W / 2 - heroSpanW / 2
-        : W / 2 + heroSpanW / 2 - lineWidth;
+        ? chunkCenterX - heroSpanW / 2
+        : chunkCenterX + heroSpanW / 2 - lineWidth;
       lineLeft = clamp(targetAnchor, marginLeft, marginRight - lineWidth);
     }
 
@@ -527,6 +540,8 @@ export function layoutChunk(
     marginLeft,
     marginRight,
     allowedWidth,
+    centerX: chunkCenterX,
+    centerY,
     blockTop,
     blockBottom: blockTop + totalBlockH,
     words: wordLayouts,
@@ -615,9 +630,9 @@ export function runLayoutSelfTest(
   words: readonly Word[],
   chunkFn: (
     w: readonly Word[],
-    opts: { maxWords: number; maxChars: number; maxGapSec: number; breakOnPunctuation: boolean }
+    opts: ChunkOptions
   ) => Chunk[],
-  baseChunkOptions: { maxChars: number; maxGapSec: number; breakOnPunctuation: boolean },
+  baseChunkOptions: Omit<ChunkOptions, 'maxWords'>,
   template: CaptionTemplate,
   keywords?: KeywordsMap
 ): LayoutSelfTestReport {

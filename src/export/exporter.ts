@@ -2,7 +2,7 @@
  * Deterministic frame-stepped exporters:
  * - Tier 1a: Transparent PNG sequence (.zip)
  * - Tier 1b: Transparent WebM with alpha (WebCodecs VP9 + webm-muxer)
- * - Tier 2: Real-time composite burn-into-video (MediaRecorder + audio track)
+ * - Tier 2: Real-time composite burn-into-video (MediaRecorder + audio track, with stall recovery)
  */
 
 import { ArrayBufferTarget, Muxer } from 'webm-muxer';
@@ -32,38 +32,59 @@ function yieldFrame(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+/**
+ * Prefer standard HTMLCanvasElement when DOM is available so document.fonts are
+ * always bound reliably and macOS/Safari avoids OffscreenCanvas.convertToBlob stalls.
+ */
 function createExportCanvas(width: number, height: number): {
   canvas: HTMLCanvasElement | OffscreenCanvas;
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 } {
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d', { alpha: true });
+    if (ctx) return { canvas, ctx };
+  }
   if (typeof OffscreenCanvas !== 'undefined') {
     const canvas = new OffscreenCanvas(width, height);
     const ctx = canvas.getContext('2d', { alpha: true });
     if (ctx) return { canvas, ctx };
   }
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d', { alpha: true });
-  if (!ctx) throw new Error('Unable to acquire 2D canvas context for export.');
-  return { canvas, ctx };
+  throw new Error('Unable to acquire 2D canvas context for export.');
 }
 
 async function canvasToPngUint8Array(
   canvas: HTMLCanvasElement | OffscreenCanvas
 ): Promise<Uint8Array> {
+  if (typeof HTMLCanvasElement !== 'undefined' && canvas instanceof HTMLCanvasElement) {
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error('Canvas PNG encoding timed out.'));
+        }
+      }, 15_000);
+
+      canvas.toBlob((b) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (b) resolve(b);
+        else reject(new Error('Canvas toBlob returned empty image.'));
+      }, 'image/png');
+    });
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
   if ('convertToBlob' in canvas && typeof canvas.convertToBlob === 'function') {
     const blob = await canvas.convertToBlob({ type: 'image/png' });
     return new Uint8Array(await blob.arrayBuffer());
   }
-  const htmlCanvas = canvas as HTMLCanvasElement;
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    htmlCanvas.toBlob(
-      (b) => (b ? resolve(b) : reject(new Error('Canvas toBlob failed'))),
-      'image/png'
-    );
-  });
-  return new Uint8Array(await blob.arrayBuffer());
+
+  throw new Error('Canvas PNG export is unavailable in this environment.');
 }
 
 export async function exportPngZip(params: {
@@ -100,7 +121,7 @@ export async function exportPngZip(params: {
 
     onProgress({ currentFrame: i + 1, totalFrames, phase: 'rendering' });
 
-    if (i % 3 === 2) {
+    if (i % 2 === 1) {
       await yieldFrame();
     }
   }
@@ -122,7 +143,7 @@ export async function checkWebMAlphaSupport(
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     return {
       supported: false,
-      reason: 'WebCodecs VideoEncoder is not available in this browser. Use PNG Zip export instead.',
+      reason: 'WebCodecs VideoEncoder is not available in this browser. Use Local Editors (.zip + FFmpeg) instead.',
     };
   }
 
@@ -148,7 +169,7 @@ export async function checkWebMAlphaSupport(
   return {
     supported: false,
     reason:
-      'VP9 alpha encoding ("alpha: keep") is not supported by VideoEncoder on this browser/GPU. Use the PNG Sequence Zip export (lossless alpha) instead.',
+      'VP9 alpha encoding ("alpha: keep") is not supported by VideoEncoder on this browser/GPU. Use Local Editors (.zip + FFmpeg) instead.',
   };
 }
 
@@ -233,7 +254,6 @@ export async function exportWebMAlpha(params: {
 
       onProgress({ currentFrame: i + 1, totalFrames, phase: 'rendering' });
 
-      // Backpressure + UI responsiveness
       if (encoder.encodeQueueSize > 8) {
         await encoder.flush();
       }
@@ -260,22 +280,59 @@ export async function exportWebMAlpha(params: {
   }
 }
 
-export function getBurnInSupportedMimeType(): string | null {
-  if (typeof MediaRecorder === 'undefined') return null;
-  const candidates = [
-    'video/webm;codecs=vp9,opus',
-    'video/webm;codecs=vp8,opus',
-    'video/webm',
-    'video/mp4',
-  ];
-  for (const mime of candidates) {
-    if (MediaRecorder.isTypeSupported(mime)) return mime;
+export function getBurnInSupportedMimeTypes(hasAudio = true): string[] {
+  if (typeof MediaRecorder === 'undefined') return [];
+  const candidates = hasAudio
+    ? [
+        'video/mp4;codecs=avc1.64002a,mp4a.40.2',
+        'video/mp4;codecs=avc1.4d402a,mp4a.40.2',
+        'video/mp4;codecs=avc1,mp4a.40.2',
+        'video/mp4',
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+      ]
+    : [
+        'video/mp4;codecs=avc1.64002a',
+        'video/mp4;codecs=avc1.4d402a',
+        'video/mp4;codecs=avc1',
+        'video/mp4',
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm',
+      ];
+  return candidates.filter((mime) => {
+    try {
+      return MediaRecorder.isTypeSupported(mime);
+    } catch {
+      return false;
+    }
+  });
+}
+
+export function getBurnInSupportedMimeType(hasAudio = true): string | null {
+  return getBurnInSupportedMimeTypes(hasAudio)[0] ?? null;
+}
+
+function hasMp4MdatAtom(bytes: Uint8Array): boolean {
+  // Scan bytes for 'mdat' (0x6d 0x64 0x61 0x74)
+  for (let i = 0; i <= bytes.length - 4; i++) {
+    if (
+      bytes[i] === 0x6d &&
+      bytes[i + 1] === 0x64 &&
+      bytes[i + 2] === 0x61 &&
+      bytes[i + 3] === 0x74
+    ) {
+      return true;
+    }
   }
-  return null;
+  return false;
 }
 
 /**
  * Tier 2: Real-time composite burn-into-video using canvas.captureStream + MediaRecorder.
+ * Prioritizes MP4 (H.264 High/Main L4.2 + AAC) for DaVinci Resolve / NLE compatibility,
+ * starts finalization timeout strictly after stop(), and validates output integrity.
  */
 export async function exportBurnIntoVideo(params: {
   videoEl: HTMLVideoElement;
@@ -290,9 +347,12 @@ export async function exportBurnIntoVideo(params: {
   onProgress: (progress: ExportProgress) => void;
 }): Promise<{ blob: Blob; mimeType: string }> {
   const { videoEl, width, height, fps, range, chunks, template, keywords, signal, onProgress } = params;
-  const mimeType = getBurnInSupportedMimeType();
-  if (!mimeType) {
+  if (typeof MediaRecorder === 'undefined') {
     throw new Error('MediaRecorder is not supported in this browser.');
+  }
+
+  if (videoEl.error) {
+    throw new Error('Loaded video cannot be decoded by this browser. Try Local Editors (.zip + FFmpeg) instead.');
   }
 
   const duration = Math.max(0.1, range.endSec - range.startSec);
@@ -304,119 +364,341 @@ export async function exportBurnIntoVideo(params: {
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Unable to create composite 2D context.');
 
-  const canvasStream = canvas.captureStream(fps);
-  const combinedStream = new MediaStream(canvasStream.getVideoTracks());
-
-  // Attempt to mix video audio track via captureStream if available
-  const videoWithCapture = videoEl as HTMLVideoElement & {
-    captureStream?: () => MediaStream;
-    mozCaptureStream?: () => MediaStream;
-  };
-  try {
-    const mediaStream =
-      videoWithCapture.captureStream?.() ?? videoWithCapture.mozCaptureStream?.();
-    if (mediaStream) {
-      for (const track of mediaStream.getAudioTracks()) {
-        combinedStream.addTrack(track);
-      }
-    }
-  } catch {
-    // Proceed without audio track if browser restricts captureStream
-  }
-
-  const recordedChunks: BlobPart[] = [];
-  const recorder = new MediaRecorder(combinedStream, {
-    mimeType,
-    videoBitsPerSecond: 6_000_000,
-  });
-
-  recorder.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) {
-      recordedChunks.push(e.data);
-    }
-  };
-
   const prevTime = videoEl.currentTime;
   const prevMuted = videoEl.muted;
   const prevLoop = videoEl.loop;
 
-  const stopPromise = new Promise<Blob>((resolve, reject) => {
-    recorder.onstop = () => {
-      resolve(new Blob(recordedChunks, { type: mimeType }));
-    };
-    recorder.onerror = () => {
-      reject(new Error('MediaRecorder failed during composite recording.'));
-    };
-  });
-
   let rafId = 0;
+  let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+  let activeRecorder: MediaRecorder | null = null;
+  let canvasStream: MediaStream | null = null;
+  let cleanedUp = false;
+
+  const drawCompositeFrame = (t: number) => {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, width, height);
+
+    if (videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+      const vw = videoEl.videoWidth;
+      const vh = videoEl.videoHeight;
+      const scale = Math.max(width / vw, height / vh);
+      const dw = vw * scale;
+      const dh = vh * scale;
+      ctx.drawImage(videoEl, (width - dw) / 2, (height - dh) / 2, dw, dh);
+    }
+
+    renderFrame(ctx, width, height, t, chunks, template, keywords, { clear: false });
+  };
+
   try {
     videoEl.pause();
     videoEl.loop = false;
     videoEl.muted = false;
-    videoEl.currentTime = range.startSec;
+
+    const videoDur =
+      Number.isFinite(videoEl.duration) && videoEl.duration > 0
+        ? videoEl.duration
+        : Infinity;
+    const startSeek = Math.min(range.startSec, Math.max(0, videoDur - 0.05));
+    videoEl.currentTime = startSeek;
 
     await new Promise<void>((resolve) => {
-      const onSeeked = () => {
-        videoEl.removeEventListener('seeked', onSeeked);
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        videoEl.removeEventListener('seeked', finish);
+        videoEl.removeEventListener('canplay', finish);
         resolve();
       };
-      videoEl.addEventListener('seeked', onSeeked);
-      setTimeout(resolve, 250);
+      if (videoEl.readyState >= 2 && Math.abs(videoEl.currentTime - startSeek) < 0.05) {
+        resolve();
+        return;
+      }
+      videoEl.addEventListener('seeked', finish);
+      videoEl.addEventListener('canplay', finish);
+      setTimeout(finish, 1000);
     });
 
-    recorder.start(250);
-    await videoEl.play();
+    // Draw initial frame before creating captureStream so stream starts with valid video dimensions/pixels
+    drawCompositeFrame(startSeek);
+
+    let videoFinished = startSeek >= videoDur - 0.05;
+    if (!videoFinished) {
+      try {
+        await videoEl.play();
+      } catch {
+        // Fallback: retry muted if browser blocks unmuted programmatic play
+        videoEl.muted = true;
+        await videoEl.play().catch(() => {
+          throw new Error(
+            'Browser blocked video playback for recording. Try clicking Play once first or use Local Editors (.zip + FFmpeg).'
+          );
+        });
+      }
+    }
+
+    canvasStream = canvas.captureStream(fps);
+    const combinedStream = new MediaStream(canvasStream.getVideoTracks());
+
+    const videoWithCapture = videoEl as HTMLVideoElement & {
+      captureStream?: () => MediaStream;
+      mozCaptureStream?: () => MediaStream;
+    };
+    if (!videoEl.muted) {
+      try {
+        const mediaStream =
+          videoWithCapture.captureStream?.() ?? videoWithCapture.mozCaptureStream?.();
+        if (mediaStream) {
+          for (const track of mediaStream.getAudioTracks()) {
+            if (track.readyState === 'live') {
+              combinedStream.addTrack(track);
+            }
+          }
+        }
+      } catch {
+        // Proceed without audio track if browser restricts captureStream
+      }
+    }
+
+    const hasAudio = combinedStream.getAudioTracks().length > 0;
+    const candidates = getBurnInSupportedMimeTypes(hasAudio);
+    if (candidates.length === 0 && hasAudio) {
+      candidates.push(...getBurnInSupportedMimeTypes(false));
+    }
+    if (candidates.length === 0) {
+      throw new Error('MediaRecorder has no supported MP4 or WebM codec in this browser.');
+    }
+
+    let mimeType = candidates[0];
+    let lastRecorderError: unknown = null;
+
+    for (const candidate of candidates) {
+      try {
+        const options: MediaRecorderOptions = {
+          mimeType: candidate,
+          videoBitsPerSecond: 16_000_000,
+        };
+        if (hasAudio) {
+          options.audioBitsPerSecond = 192_000;
+        }
+        activeRecorder = new MediaRecorder(combinedStream, options);
+        mimeType = candidate;
+        break;
+      } catch (err) {
+        lastRecorderError = err;
+      }
+    }
+
+    if (!activeRecorder) {
+      throw lastRecorderError instanceof Error
+        ? lastRecorderError
+        : new Error('Unable to initialize MediaRecorder for video export.');
+    }
+
+    const recorder = activeRecorder;
+    const recordedChunks: BlobPart[] = [];
+    let runtimeRecorderError: Error | null = null;
+
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) {
+        recordedChunks.push(e.data);
+      }
+    };
+    recorder.onerror = () => {
+      runtimeRecorderError = new Error('MediaRecorder failed while encoding video frames.');
+    };
+
+    recorder.start(1000);
 
     await new Promise<void>((resolve, reject) => {
-      const tick = () => {
+      let finished = false;
+      let virtualT = startSeek;
+      let lastTickPerf = performance.now();
+      let lastVideoTime = videoEl.currentTime;
+      let lastProgressPerf = performance.now();
+      let nudgeCount = 0;
+
+      const finishLoop = (err?: Error) => {
+        if (finished) return;
+        finished = true;
+        cancelAnimationFrame(rafId);
+        if (fallbackTimer) {
+          clearInterval(fallbackTimer);
+          fallbackTimer = null;
+        }
+        videoEl.removeEventListener('error', onVideoError);
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const onVideoError = () => {
+        finishLoop(
+          new Error(
+            `Video decoding failed at ${virtualT.toFixed(2)}s. Use Local Editors (.zip + FFmpeg) to composite this video reliably.`
+          )
+        );
+      };
+      videoEl.addEventListener('error', onVideoError);
+
+      const drawStep = () => {
+        if (finished) return;
         if (signal.aborted) {
-          reject(new DOMException('Export cancelled', 'AbortError'));
+          finishLoop(new DOMException('Export cancelled', 'AbortError'));
+          return;
+        }
+        if (runtimeRecorderError) {
+          finishLoop(runtimeRecorderError);
+          return;
+        }
+        if (videoEl.error) {
+          onVideoError();
           return;
         }
 
-        const t = videoEl.currentTime;
-        // Draw video cover-fitted onto canvas
-        ctx.fillStyle = '#000000';
-        ctx.fillRect(0, 0, width, height);
+        const now = performance.now();
+        const dt = Math.min(0.1, Math.max(0, (now - lastTickPerf) / 1000));
+        lastTickPerf = now;
 
-        const vw = videoEl.videoWidth || width;
-        const vh = videoEl.videoHeight || height;
-        const scale = Math.max(width / vw, height / vh);
-        const dw = vw * scale;
-        const dh = vh * scale;
-        ctx.drawImage(videoEl, (width - dw) / 2, (height - dh) / 2, dw, dh);
+        const curDur =
+          Number.isFinite(videoEl.duration) && videoEl.duration > 0
+            ? videoEl.duration
+            : Infinity;
 
-        renderFrame(ctx, width, height, t, chunks, template, keywords, { clear: false });
+        if (!videoFinished) {
+          const vt = videoEl.currentTime;
+          if (Math.abs(vt - lastVideoTime) > 0.001) {
+            lastVideoTime = vt;
+            lastProgressPerf = now;
+            nudgeCount = 0;
+          }
 
-        const elapsed = Math.max(0, t - range.startSec);
+          if (videoEl.ended || vt >= curDur - 0.04) {
+            videoFinished = true;
+            virtualT = Math.max(virtualT, vt);
+            if (Number.isFinite(curDur) && range.endSec <= curDur + 0.05) {
+              virtualT = range.endSec;
+            }
+          } else {
+            virtualT = vt;
+            const stalledMs = now - lastProgressPerf;
+            if (stalledMs > 1500 && stalledMs < 6000 && nudgeCount < 3) {
+              nudgeCount++;
+              lastProgressPerf = now;
+              if (videoEl.paused) {
+                videoEl.play().catch(() => {});
+              } else {
+                videoEl.currentTime = Math.min(curDur - 0.05, vt + 0.05);
+              }
+            } else if (stalledMs >= 6000) {
+              finishLoop(
+                new Error(
+                  `Video playback stalled at ${vt.toFixed(2)}s (frame ${Math.floor(
+                    Math.max(0, vt - range.startSec) * fps
+                  )}). Keep the tab active or use Local Editors (.zip + FFmpeg) for guaranteed frame-by-frame output.`
+                )
+              );
+              return;
+            }
+          }
+        } else {
+          // Video ended before transcript end: keep advancing clock smoothly to finish remaining captions
+          virtualT += dt;
+        }
+
+        drawCompositeFrame(virtualT);
+
+        const elapsed = Math.max(0, virtualT - range.startSec);
         const approxFrame = Math.min(totalFrames, Math.floor(elapsed * fps));
         onProgress({ currentFrame: approxFrame, totalFrames, phase: 'rendering' });
 
-        if (t >= range.endSec || videoEl.ended) {
-          resolve();
+        if (virtualT >= range.endSec) {
+          finishLoop();
           return;
         }
-        rafId = requestAnimationFrame(tick);
       };
-      rafId = requestAnimationFrame(tick);
+
+      const rafLoop = () => {
+        drawStep();
+        if (!finished) {
+          rafId = requestAnimationFrame(rafLoop);
+        }
+      };
+
+      rafId = requestAnimationFrame(rafLoop);
+      // Fallback heartbeat in case background/throttled tab pauses rAF
+      fallbackTimer = setInterval(drawStep, Math.max(16, Math.round(1000 / fps)));
     });
 
     onProgress({ currentFrame: totalFrames, totalFrames, phase: 'finalizing' });
+
+    // Start finalization promise and guard ONLY now when stopping the recorder
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      if (recorder.state === 'inactive') {
+        resolve(new Blob(recordedChunks, { type: mimeType }));
+        return;
+      }
+
+      const stopGuard = setTimeout(() => {
+        if (recordedChunks.length > 0) {
+          resolve(new Blob(recordedChunks, { type: mimeType }));
+        } else {
+          reject(new Error('MediaRecorder timed out while finalizing video.'));
+        }
+      }, 10_000);
+
+      recorder.onstop = () => {
+        clearTimeout(stopGuard);
+        resolve(new Blob(recordedChunks, { type: mimeType }));
+      };
+      recorder.onerror = () => {
+        clearTimeout(stopGuard);
+        reject(new Error('MediaRecorder failed during finalization.'));
+      };
+
+      try {
+        recorder.stop();
+      } catch (err) {
+        clearTimeout(stopGuard);
+        reject(err instanceof Error ? err : new Error('Failed to stop MediaRecorder.'));
+      }
+    });
+
     videoEl.pause();
-    if (recorder.state !== 'inactive') {
-      recorder.stop();
+    cleanedUp = true;
+
+    // Validate output is non-empty and (for MP4) contains actual media data ('mdat'), not header-only
+    if (blob.size < 2048) {
+      throw new Error(
+        'Browser video recorder produced an empty/header-only file. Use Local Editors (.zip + FFmpeg) -> Burn onto video for reliable full-quality output.'
+      );
     }
-    const blob = await stopPromise;
+    if (mimeType.includes('mp4') && blob.size < 65_536) {
+      const sample = new Uint8Array(await blob.arrayBuffer());
+      if (!hasMp4MdatAtom(sample)) {
+        throw new Error(
+          'Browser MP4 recorder wrote no video frames (header-only). Use Local Editors (.zip + FFmpeg) -> Burn onto video for guaranteed MP4 output.'
+        );
+      }
+    }
+
     return { blob, mimeType };
   } finally {
     cancelAnimationFrame(rafId);
-    videoEl.pause();
-    if (recorder.state !== 'inactive') {
-      try {
-        recorder.stop();
-      } catch {
-        // ignore
+    if (fallbackTimer) clearInterval(fallbackTimer);
+    if (!cleanedUp) {
+      videoEl.pause();
+      if (activeRecorder && activeRecorder.state !== 'inactive') {
+        try {
+          activeRecorder.stop();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (canvasStream) {
+      for (const track of canvasStream.getTracks()) {
+        track.stop();
       }
     }
     videoEl.currentTime = prevTime;
@@ -436,8 +718,7 @@ export function estimateExportStats(params: {
   const megapixels = (params.width * params.height) / 1_000_000;
 
   if (params.format === 'png-zip') {
-    // Transparent captions PNGs compress reasonably well even inside PNG zlib (~80-160 KB per 1080p frame)
-    const mb = (totalFrames * megapixels * 0.065);
+    const mb = totalFrames * megapixels * 0.065;
     const sec = Math.max(1, Math.round(totalFrames * 0.025));
     return {
       totalFrames,
@@ -446,7 +727,7 @@ export function estimateExportStats(params: {
     };
   }
   if (params.format === 'webm-alpha') {
-    const mb = (params.durationSec * 8) / 8; // ~8 Mbps
+    const mb = (params.durationSec * 8) / 8;
     const sec = Math.max(1, Math.round(totalFrames * 0.015));
     return {
       totalFrames,
@@ -454,10 +735,10 @@ export function estimateExportStats(params: {
       estimatedSec: `~${sec}s`,
     };
   }
-  const mb = (params.durationSec * 6) / 8;
+  const mb = (params.durationSec * 16) / 8;
   return {
     totalFrames,
-    estimatedMb: `~${Math.max(0.3, mb).toFixed(1)} MB`,
+    estimatedMb: `~${Math.max(0.5, mb).toFixed(1)} MB`,
     estimatedSec: `~${Math.max(1, Math.ceil(params.durationSec))}s (real-time)`,
   };
 }

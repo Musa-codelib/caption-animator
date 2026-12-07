@@ -1,49 +1,6 @@
 # Caption Animator
 
-A free caption animator app, with smooth animations and professional presets inspired by the quality of Adobe After Effects.
-
-## Preview
-
-![Caption Animator UI](ui-screenshot.png)
-
-## Stack
-
-| Layer | Technology |
-| --- | --- |
-| **Frontend** | React 19, TypeScript |
-| **Build Tool** | Vite 8 |
-| **Styling** | Tailwind CSS + @tailwindcss/vite |
-| **Animation** | motion (Framer Motion) |
-| **Icons** | Lucide React |
-| **Video Export** | WebCodecs (VideoEncoder), MediaRecorder, webm-muxer |
-| **Runtime** | Browser-only (no backend required) |
-
-## The Problem
-
-Everywhere we looked, creators reaching millions of views were using beautifully animated, polished captions — and almost all of them were built by hand in professional tools like After Effects or DaVinci Resolve. That takes real time, real skill and expensive software, while most captioning apps kept shipping the same generic, basic animations.
-
-## The Solution
-
-Caption Animator bridges the gap between professional quality and accessible tools. Create viral-worthy animated captions without:
-- Spending hours learning complex software
-- Paying for expensive subscriptions
-- Compromising on animation quality
-
-## Features
-
-### 15 Viral Preset Templates
-We added 15 viral preset templates in version 1 — professionally designed animations that creators are actually using on TikTok, YouTube, and Instagram.
-
-### Granular Control
-The tool is very granular — you have complete control over:
-- Individual word animations
-- Keyword highlighting
-- Scribble effects
-- Typography and styling
-- Layout and timing
-
-### Browser-Based
-No downloads needed. Everything runs in your browser using modern Web APIs like WebCodecs and MediaRecorder for high-quality video export.
+Browser-only kinetic caption generator that turns word-level transcripts (`.json` or `.srt`) into animated Canvas 2D captions with live preview and transparent alpha export (PNG `.zip` sequence, WebM VP9 with alpha, or burned-in composite video).
 
 ## Architecture
 
@@ -95,7 +52,3 @@ Adding a preset requires **zero engine changes**:
 1. Open `src/engine/templates.ts`.
 2. Append a new `CaptionTemplate` object to `PRESET_TEMPLATES` (or export/load any matching JSON file directly via **Load** in the right panel).
 3. If your preset introduces a new Google Font, include its `<link>` in `index.html` and add its spec to `REQUIRED_FONT_SPECS` in `src/ui/fonts.ts`.
-
-## For Support or Feedback
-
-Let us know what you'd like to see in future versions!

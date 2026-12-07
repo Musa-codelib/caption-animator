@@ -32,6 +32,8 @@ export interface ChunkOptions {
   maxChars: number;
   maxGapSec: number;
   breakOnPunctuation: boolean;
+  removePunctuation?: boolean;
+  fillGaps?: boolean;
 }
 
 export interface NormalizedTranscript {
@@ -249,7 +251,72 @@ export const DEFAULT_CHUNK_OPTIONS: ChunkOptions = {
   maxChars: 24,
   maxGapSec: 0.6,
   breakOnPunctuation: true,
+  removePunctuation: false,
+  fillGaps: false,
 };
+
+/**
+ * Strips punctuation characters from caption text while preserving letters
+ * (including Arabic diacritics \p{M}), digits, and internal apostrophes (e.g. "don't").
+ */
+export function stripPunctuationText(text: string): string {
+  return text
+    .replace(/[^\p{L}\p{M}\p{N}'’\s]/gu, '')
+    .replace(/(^['’]+|['’]+$)/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function removePunctuationFromWords(words: readonly Word[]): Word[] {
+  const result: Word[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const cleaned = stripPunctuationText(w.text);
+    if (!cleaned) continue;
+    result.push({
+      ...w,
+      text: cleaned,
+      bare: toBareWord(cleaned),
+      rtl: containsArabicScript(cleaned),
+    });
+  }
+  return result;
+}
+
+export function fillTimestampGaps(words: readonly Word[]): Word[] {
+  if (words.length <= 1) return words.map((w) => ({ ...w }));
+  const result: Word[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const next = i + 1 < words.length ? words[i + 1] : null;
+    const nextEnd = next && next.start > w.end ? next.start : w.end;
+    result.push({
+      ...w,
+      end: nextEnd,
+    });
+  }
+  return result;
+}
+
+export function fillChunkTimestampGaps(chunks: readonly Chunk[]): Chunk[] {
+  if (chunks.length === 0) return [];
+  const flat: Word[] = [];
+  for (const ch of chunks) {
+    for (const w of ch.words) flat.push(w);
+  }
+  const filledFlat = fillTimestampGaps(flat);
+  let cursor = 0;
+  return chunks.map((ch) => {
+    const wordsSlice = filledFlat.slice(cursor, cursor + ch.words.length);
+    cursor += ch.words.length;
+    return {
+      ...ch,
+      start: wordsSlice[0]?.start ?? ch.start,
+      end: wordsSlice[wordsSlice.length - 1]?.end ?? ch.end,
+      words: wordsSlice,
+    };
+  });
+}
 
 export function chunk(
   words: readonly Word[],
@@ -265,6 +332,7 @@ export function chunk(
   const chunks: Chunk[] = [];
   let bucket: Word[] = [];
   let bucketChars = 0;
+  let lastRawText = '';
 
   const flush = () => {
     if (bucket.length === 0) return;
@@ -285,20 +353,40 @@ export function chunk(
     });
     bucket = [];
     bucketChars = 0;
+    lastRawText = '';
   };
 
   for (let i = 0; i < words.length; i++) {
-    const word = words[i];
+    const rawWord = words[i];
+    const displayWord = opts.removePunctuation
+      ? (() => {
+          const cleaned = stripPunctuationText(rawWord.text);
+          if (!cleaned) return null;
+          return {
+            ...rawWord,
+            text: cleaned,
+            bare: toBareWord(cleaned),
+            rtl: containsArabicScript(cleaned),
+          };
+        })()
+      : rawWord;
+
+    if (!displayWord) {
+      continue;
+    }
+
     if (bucket.length === 0) {
-      bucket.push(word);
-      bucketChars = word.text.length;
+      bucket.push(displayWord);
+      bucketChars = displayWord.text.length;
+      lastRawText = rawWord.text;
       continue;
     }
 
     const prev = bucket[bucket.length - 1];
-    const nextChars = bucketChars + 1 + word.text.length;
-    const gap = word.start - prev.end;
-    const hitPunctuation = opts.breakOnPunctuation && PUNCTUATION_BREAK_RE.test(prev.text);
+    const nextChars = bucketChars + 1 + displayWord.text.length;
+    const gap = displayWord.start - prev.end;
+    const hitPunctuation =
+      opts.breakOnPunctuation && PUNCTUATION_BREAK_RE.test(lastRawText);
 
     if (
       bucket.length >= maxWords ||
@@ -307,16 +395,17 @@ export function chunk(
       hitPunctuation
     ) {
       flush();
-      bucket.push(word);
-      bucketChars = word.text.length;
+      bucket.push(displayWord);
+      bucketChars = displayWord.text.length;
     } else {
-      bucket.push(word);
+      bucket.push(displayWord);
       bucketChars = nextChars;
     }
+    lastRawText = rawWord.text;
   }
 
   flush();
-  return chunks;
+  return opts.fillGaps ? fillChunkTimestampGaps(chunks) : chunks;
 }
 
 export function autoPickKeywords(

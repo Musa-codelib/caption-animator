@@ -1,6 +1,7 @@
 /**
  * Minimal STORE-only (uncompressed) ZIP writer with CRC-32.
  * Produces standard .zip archives compatible with macOS, Windows, Linux, and ffmpeg pipelines.
+ * Uses Blob parts to avoid allocating a single giant contiguous ArrayBuffer for all frames.
  */
 
 export interface ZipEntryInput {
@@ -31,26 +32,14 @@ export function crc32(bytes: Uint8Array): number {
 export function buildStoreZip(entries: readonly ZipEntryInput[]): Blob {
   const encoder = new TextEncoder();
   const encodedNames = entries.map((e) => encoder.encode(e.name));
-
-  let localSize = 0;
-  let centralSize = 0;
-
-  for (let i = 0; i < entries.length; i++) {
-    const nameLen = encodedNames[i].length;
-    localSize += 30 + nameLen + entries[i].data.length;
-    centralSize += 46 + nameLen;
-  }
-
-  const totalSize = localSize + centralSize + 22;
-  const buffer = new ArrayBuffer(totalSize);
-  const view = new DataView(buffer);
-  const out = new Uint8Array(buffer);
+  const parts: BlobPart[] = [];
 
   let offset = 0;
+  let centralSize = 0;
   const localOffsets: number[] = new Array(entries.length);
   const crcs: number[] = new Array(entries.length);
 
-  // Local file headers + file payloads
+  // Local file headers + file payloads (streamed as Blob parts without copying PNG payloads)
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     const nameBytes = encodedNames[i];
@@ -60,64 +49,79 @@ export function buildStoreZip(entries: readonly ZipEntryInput[]): Blob {
     localOffsets[i] = offset;
     crcs[i] = crc;
 
-    view.setUint32(offset, 0x04034b50, true); // Local file header signature
-    view.setUint16(offset + 4, 20, true); // Version needed to extract (2.0)
-    view.setUint16(offset + 6, 0x0800, true); // UTF-8 filename flag
-    view.setUint16(offset + 8, 0, true); // Compression method: 0 = STORE
-    view.setUint16(offset + 10, 0, true); // Mod time
-    view.setUint16(offset + 12, 0x5421, true); // Mod date
-    view.setUint32(offset + 14, crc, true); // CRC-32
-    view.setUint32(offset + 18, data.length, true); // Compressed size
-    view.setUint32(offset + 22, data.length, true); // Uncompressed size
-    view.setUint16(offset + 26, nameBytes.length, true); // Filename length
-    view.setUint16(offset + 28, 0, true); // Extra field length
+    const headerLen = 30 + nameBytes.length;
+    const headerBuf = new ArrayBuffer(headerLen);
+    const view = new DataView(headerBuf);
+    const headerBytes = new Uint8Array(headerBuf);
 
-    out.set(nameBytes, offset + 30);
-    out.set(data, offset + 30 + nameBytes.length);
-    offset += 30 + nameBytes.length + data.length;
+    view.setUint32(0, 0x04034b50, true); // Local file header signature
+    view.setUint16(4, 20, true); // Version needed to extract (2.0)
+    view.setUint16(6, 0x0800, true); // UTF-8 filename flag
+    view.setUint16(8, 0, true); // Compression method: 0 = STORE
+    view.setUint16(10, 0, true); // Mod time
+    view.setUint16(12, 0x5421, true); // Mod date
+    view.setUint32(14, crc, true); // CRC-32
+    view.setUint32(18, data.byteLength, true); // Compressed size
+    view.setUint32(22, data.byteLength, true); // Uncompressed size
+    view.setUint16(26, nameBytes.length, true); // Filename length
+    view.setUint16(28, 0, true); // Extra field length
+    headerBytes.set(nameBytes, 30);
+
+    parts.push(headerBytes);
+    parts.push(
+      data.buffer instanceof ArrayBuffer
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : new Uint8Array(data)
+    );
+
+    offset += headerLen + data.byteLength;
+    centralSize += 46 + nameBytes.length;
   }
 
   const centralDirOffset = offset;
+  const tailBuf = new ArrayBuffer(centralSize + 22);
+  const tailView = new DataView(tailBuf);
+  const tailBytes = new Uint8Array(tailBuf);
+  let tailOffset = 0;
 
   // Central directory headers
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     const nameBytes = encodedNames[i];
-    const dataLen = entry.data.length;
+    const dataLen = entry.data.byteLength;
 
-    view.setUint32(offset, 0x02014b50, true); // Central directory signature
-    view.setUint16(offset + 4, 20, true); // Version made by
-    view.setUint16(offset + 6, 20, true); // Version needed
-    view.setUint16(offset + 8, 0x0800, true); // UTF-8 filename flag
-    view.setUint16(offset + 10, 0, true); // STORE
-    view.setUint16(offset + 12, 0, true); // Mod time
-    view.setUint16(offset + 14, 0x5421, true); // Mod date
-    view.setUint32(offset + 16, crcs[i], true); // CRC-32
-    view.setUint32(offset + 20, dataLen, true); // Compressed size
-    view.setUint32(offset + 24, dataLen, true); // Uncompressed size
-    view.setUint16(offset + 28, nameBytes.length, true); // Filename length
-    view.setUint16(offset + 30, 0, true); // Extra length
-    view.setUint16(offset + 32, 0, true); // Comment length
-    view.setUint16(offset + 34, 0, true); // Disk number start
-    view.setUint16(offset + 36, 0, true); // Internal attrs
-    view.setUint32(offset + 38, 0, true); // External attrs
-    view.setUint32(offset + 42, localOffsets[i], true); // Relative offset of local header
+    tailView.setUint32(tailOffset, 0x02014b50, true); // Central directory signature
+    tailView.setUint16(tailOffset + 4, 20, true); // Version made by
+    tailView.setUint16(tailOffset + 6, 20, true); // Version needed
+    tailView.setUint16(tailOffset + 8, 0x0800, true); // UTF-8 filename flag
+    tailView.setUint16(tailOffset + 10, 0, true); // STORE
+    tailView.setUint16(tailOffset + 12, 0, true); // Mod time
+    tailView.setUint16(tailOffset + 14, 0x5421, true); // Mod date
+    tailView.setUint32(tailOffset + 16, crcs[i], true); // CRC-32
+    tailView.setUint32(tailOffset + 20, dataLen, true); // Compressed size
+    tailView.setUint32(tailOffset + 24, dataLen, true); // Uncompressed size
+    tailView.setUint16(tailOffset + 28, nameBytes.length, true); // Filename length
+    tailView.setUint16(tailOffset + 30, 0, true); // Extra length
+    tailView.setUint16(tailOffset + 32, 0, true); // Comment length
+    tailView.setUint16(tailOffset + 34, 0, true); // Disk number start
+    tailView.setUint16(tailOffset + 36, 0, true); // Internal attrs
+    tailView.setUint32(tailOffset + 38, 0, true); // External attrs
+    tailView.setUint32(tailOffset + 42, localOffsets[i], true); // Relative offset of local header
 
-    out.set(nameBytes, offset + 46);
-    offset += 46 + nameBytes.length;
+    tailBytes.set(nameBytes, tailOffset + 46);
+    tailOffset += 46 + nameBytes.length;
   }
 
-  const centralDirSize = offset - centralDirOffset;
-
   // End of central directory record
-  view.setUint32(offset, 0x06054b50, true);
-  view.setUint16(offset + 4, 0, true);
-  view.setUint16(offset + 6, 0, true);
-  view.setUint16(offset + 8, entries.length, true);
-  view.setUint16(offset + 10, entries.length, true);
-  view.setUint32(offset + 12, centralDirSize, true);
-  view.setUint32(offset + 16, centralDirOffset, true);
-  view.setUint16(offset + 20, 0, true);
+  tailView.setUint32(tailOffset, 0x06054b50, true);
+  tailView.setUint16(tailOffset + 4, 0, true);
+  tailView.setUint16(tailOffset + 6, 0, true);
+  tailView.setUint16(tailOffset + 8, entries.length & 0xffff, true);
+  tailView.setUint16(tailOffset + 10, entries.length & 0xffff, true);
+  tailView.setUint32(tailOffset + 12, centralSize, true);
+  tailView.setUint32(tailOffset + 16, centralDirOffset, true);
+  tailView.setUint16(tailOffset + 20, 0, true);
 
-  return new Blob([buffer], { type: 'application/zip' });
+  parts.push(tailBytes);
+  return new Blob(parts, { type: 'application/zip' });
 }

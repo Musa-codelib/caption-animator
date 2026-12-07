@@ -312,7 +312,7 @@ export function renderFrame(
     chunkAlpha = cAnim.from + (1 - cAnim.from) * cEased;
   }
 
-  const chunkCenterX = W / 2;
+  const chunkCenterX = layout.centerX;
   const chunkCenterY = (layout.blockTop + layout.blockBottom) / 2;
 
   ctx.save();

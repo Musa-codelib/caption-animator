@@ -81,6 +81,11 @@ export interface DecorationRule {
   arrowFrom?: ArrowDirection;
 }
 
+export interface ChunkPositionOverride {
+  xFrac?: number;
+  yFrac?: number;
+}
+
 export interface CaptionTemplate {
   id: string;
   name: string;
@@ -103,7 +108,9 @@ export interface CaptionTemplate {
   keywordStyle?: KeywordStyleOverride;
   layoutMode?: LayoutMode;
   staggerAlign?: StaggerAlign;
+  xFrac?: number;
   yFrac: number;
+  chunkPositions?: Record<string, ChunkPositionOverride>;
   maxWidthFrac: number;
   maxLines: number;
   maxLinesRtl?: number;

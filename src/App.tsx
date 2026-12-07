@@ -143,6 +143,7 @@ export default function App() {
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
   const [previewFps, setPreviewFps] = useState<number>(30);
   const [showLayoutBoxes, setShowLayoutBoxes] = useState(false);
+  const [positionScope, setPositionScope] = useState<'all' | 'chunk'>('all');
   const [selfTestReport, setSelfTestReport] = useState<LayoutSelfTestReport | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
 
@@ -156,9 +157,11 @@ export default function App() {
   const [showVideoBehind, setShowVideoBehind] = useState(true);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const timeRef = useRef<number>(0);
+  const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
   const chunks = useMemo(() => chunk(words, chunkOptions), [words, chunkOptions]);
 
@@ -257,7 +260,15 @@ export default function App() {
       template.fontLatin,
       template.fontRtl,
       template.fontWeight,
-      template.fontStyle ?? 'normal'
+      template.fontStyle ?? 'normal',
+      template.fontRtlWeight,
+      template.keywordStyle?.enabled && template.keywordStyle.fontLatin
+        ? {
+            family: template.keywordStyle.fontLatin,
+            weight: template.keywordStyle.fontWeight ?? template.fontWeight,
+            style: template.keywordStyle.fontStyle ?? 'normal',
+          }
+        : undefined
     ).then(() => {
       if (active) {
         drawFrameAt(timeRef.current);
@@ -267,7 +278,17 @@ export default function App() {
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [template.fontLatin, template.fontRtl, template.fontWeight, template.fontStyle]);
+  }, [
+    template.fontLatin,
+    template.fontRtl,
+    template.fontWeight,
+    template.fontRtlWeight,
+    template.fontStyle,
+    template.keywordStyle?.enabled,
+    template.keywordStyle?.fontLatin,
+    template.keywordStyle?.fontWeight,
+    template.keywordStyle?.fontStyle,
+  ]);
 
   const drawFrameAt = useCallback(
     (t: number) => {
@@ -302,9 +323,9 @@ export default function App() {
   }, [drawFrameAt, fontsReady, currentTime]);
 
   const getActiveMediaElement = useCallback((): HTMLMediaElement | null => {
-    if (!mediaInfo) return null;
+    if (!mediaInfo?.url) return null;
     return mediaInfo.kind === 'video' ? videoRef.current : audioRef.current;
-  }, [mediaInfo]);
+  }, [mediaInfo?.kind, mediaInfo?.url]);
 
   const seekTo = useCallback(
     (nextT: number) => {
@@ -434,14 +455,29 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [togglePlay, seekTo, previewFps]);
 
-  // Clean up object URLs on media change/unmount
+  // Clean up object URLs only when the URL actually changes or unmounts
   useEffect(() => {
+    const url = mediaInfo?.url;
     return () => {
-      if (mediaInfo?.url) {
-        URL.revokeObjectURL(mediaInfo.url);
+      if (url) {
+        URL.revokeObjectURL(url);
       }
     };
-  }, [mediaInfo]);
+  }, [mediaInfo?.url]);
+
+  // Measure available preview stage bounds for exact aspect-ratio box sizing
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      setStageSize({ w: rect.width, h: rect.height });
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const loadDemo = (raw: typeof ENGLISH_DEMO_RAW) => {
     const norm = normalize(raw);
@@ -570,6 +606,8 @@ export default function App() {
         maxChars: chunkOptions.maxChars,
         maxGapSec: chunkOptions.maxGapSec,
         breakOnPunctuation: chunkOptions.breakOnPunctuation,
+        removePunctuation: chunkOptions.removePunctuation,
+        fillGaps: chunkOptions.fillGaps,
       },
       effectiveTemplate,
       effectiveKeywords
@@ -596,14 +634,30 @@ export default function App() {
     seekTo(0);
   };
 
-  const aspectStyle: React.CSSProperties = {
-    aspectRatio: `${aspectRatio.width} / ${aspectRatio.height}`,
-  };
+  const previewBoxStyle = useMemo<React.CSSProperties>(() => {
+    if (stageSize.w > 0 && stageSize.h > 0) {
+      const scale = Math.min(
+        stageSize.w / aspectRatio.width,
+        stageSize.h / aspectRatio.height
+      );
+      return {
+        width: `${Math.max(1, Math.floor(aspectRatio.width * scale))}px`,
+        height: `${Math.max(1, Math.floor(aspectRatio.height * scale))}px`,
+      };
+    }
+    return {
+      aspectRatio: `${aspectRatio.width} / ${aspectRatio.height}`,
+      width: aspectRatio.width >= aspectRatio.height ? '100%' : 'auto',
+      height: aspectRatio.height > aspectRatio.width ? '100%' : 'auto',
+      maxWidth: '100%',
+      maxHeight: '100%',
+    };
+  }, [stageSize.w, stageSize.h, aspectRatio.width, aspectRatio.height]);
 
   return (
-    <div className="min-h-screen lg:h-screen flex flex-col bg-[#0B0D11] text-[#E6E9EF] overflow-x-hidden lg:overflow-hidden">
+    <div className="min-h-screen lg:h-screen flex flex-col bg-[#0A0B0E] text-[#E6E9EF] overflow-x-hidden lg:overflow-hidden">
       {/* Top Bar */}
-      <header className="h-14 shrink-0 px-5 border-b border-white/10 bg-[#0E1117] flex items-center justify-between gap-8">
+      <header className="h-14 shrink-0 px-5 border-b border-white/10 bg-[#12151B] flex items-center justify-between gap-8">
         <span className="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0">
           Caption Animator
         </span>
@@ -699,9 +753,13 @@ export default function App() {
           {/* Preview Stage */}
           <div className="flex-1 min-h-[340px] p-4 sm:p-6 flex items-center justify-center overflow-hidden">
             <div
-              style={aspectStyle}
-              className="relative max-h-full max-w-full h-full w-auto max-h-[calc(100vh-290px)] checkerboard-dark rounded border border-white/15 shadow-2xl overflow-hidden flex items-center justify-center"
+              ref={stageRef}
+              className="w-full h-full min-h-0 min-w-0 flex items-center justify-center"
             >
+              <div
+                style={previewBoxStyle}
+                className="relative shrink-0 checkerboard-dark rounded border border-white/15 shadow-2xl overflow-hidden flex items-center justify-center"
+              >
               {mediaInfo?.kind === 'video' && (
                 <video
                   ref={videoRef}
@@ -745,6 +803,7 @@ export default function App() {
                 height={aspectRatio.height}
                 className="relative z-10 w-full h-full object-contain block pointer-events-none"
               />
+              </div>
             </div>
           </div>
 
@@ -912,6 +971,15 @@ export default function App() {
           template={template}
           fontsReady={fontsReady}
           maxWords={chunkOptions.maxWords}
+          chunks={chunks}
+          currentChunk={currentState?.chunk ?? null}
+          currentTime={currentTime}
+          positionScope={positionScope}
+          onPositionScopeChange={setPositionScope}
+          onSeek={(t) => {
+            setIsPlaying(false);
+            seekTo(t);
+          }}
           onSelectPreset={handleSelectPreset}
           onUpdateTemplate={(next) => {
             setTemplate(next);
@@ -938,6 +1006,8 @@ export default function App() {
         keywords={effectiveKeywords}
         videoEl={videoRef.current}
         hasVideo={mediaInfo?.kind === 'video'}
+        mediaName={mediaInfo?.name ?? null}
+        mediaKind={mediaInfo?.kind ?? null}
       />
     </div>
   );
