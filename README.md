@@ -44,14 +44,15 @@ Caption Animator bridges the gap between professional quality and accessible too
 
 ## Features
 
-### 22+ Viral Preset Templates (v2)
-Version 2 launches with 22+ professionally designed presets inspired by trending抖音/YouTube Shorts creators:
+### 15 Viral Preset Templates (v2)
+Version 2 expands from 8 to 15 professionally designed presets inspired by trending creators:
 - **Hormozi** - Bold uppercase with pop entrance (most popular)
 - **Ali Clean** - Clean Montserrat with active box highlight
 - **Karaoke** - Gradient sweep animation
 - **Typewriter** - Terminal-style text reveal
 - **Pop Bounce** - 4-color cycling active words
-- **Scribble Underline/Circle** - Hand-drawn highlight effects
+- **Scribble Underline** - Hand-drawn underline effect
+- **Scribble Circle** - Hand-drawn circle highlight
 - **Marker Highlight** - Permanent marker aesthetic
 - **GFX Mentor** - Premium font pairing with keyword glow
 - **Karachi Neon** - Text with luminous outer glow
@@ -62,7 +63,7 @@ Version 2 launches with 22+ professionally designed presets inspired by trending
 - **Simple Rise** - Minimal upward entrance
 
 ### New in v2
-- **22+ preset templates** (up from 8)
+- **15 preset templates** (up from 8)
 - **Keyword glow** effects for premium look
 - **Editorial stagger layout** for three-tier hero text
 - **Scribble decorations** (underline, circle, marker, swirl)
@@ -90,7 +91,7 @@ No downloads needed. Everything runs in your browser using modern Web APIs like 
   - `layout.ts`: integer font-size shrink loop, strict Canvas 2D measurement, active-scale reservation, RTL flow, and `runLayoutSelfTest`.
   - `decorations.ts`: procedural `mulberry32`-seeded scribble & highlight paths (`underline`, `circle`, `marker`, `arrow`, `strike`, `dottedSwirl`).
   - `draw.ts`: pure `renderFrame(ctx, W, H, t, chunks, template, keywords)` renderer.
-  - `templates.ts`: plain JSON template definitions and the 22 built-in presets.
+  - `templates.ts`: plain JSON template definitions and the 15 built-in presets.
   - `ease.ts`, `prng.ts`, `demos.ts`.
 - `src/export/` — Deterministic frame-stepped PNG sequence `.zip` (`STORE` + CRC-32), WebCodecs VP9 alpha `.webm` (`webm-muxer`), local command execution (`localCommands.ts`).
 - `src/ui/` — React + Tailwind studio UI shell (including `CollapsiblePanel` for organized workspace).
