@@ -9,3 +9,6 @@ coverage/
 .aistudio/
 *.tempmedia
 Thumbs.db
+
+# Public assets (for productiondeployments)
+public/assets/
