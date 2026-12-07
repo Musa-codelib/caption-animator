@@ -18,6 +18,19 @@ Browser-only kinetic caption generator that turns word-level transcripts (`.json
 | **Video Export** | WebCodecs (VideoEncoder), MediaRecorder, webm-muxer |
 | **Runtime** | Browser-only (no backend required) |
 
+## New in v2
+
+| Feature | Description |
+| --- | --- |
+| 22+ Presets | Expanded from 8 to 22+ professionally designed templates |
+| Keyword Glow | Optional luminous outer glow on highlighted words |
+| Editorial Stagger | Three-tier vertical layout forhero text effects |
+| Scribble Decorations | Underline, circle, marker, swirl, and arrow effects |
+| Collapsible UI | Better workspace organization with collapsible panels |
+| Alternate Active Fills | 4-color cycling for active words |
+| Keyword Style Override | Font, scale, gradient, and glow per-keyword |
+| Arrow Decorations | Directional arrows (topLeft, topLeft, bottomLeft, bottomRight) |
+
 ## The Problem
 
 Everywhere we looked, creators reaching millions of views were using beautifully animated, polished captions — and almost all of them were built by hand in professional tools like After Effects or DaVinci Resolve. That takes real time, real skill and expensive software, while most captioning apps kept shipping the same generic, basic animations.
@@ -31,8 +44,32 @@ Caption Animator bridges the gap between professional quality and accessible too
 
 ## Features
 
-### 15 Viral Preset Templates
-We added 15 viral preset templates in version 1 — professionally designed animations that creators are actually using on TikTok, YouTube, and Instagram.
+### 22+ Viral Preset Templates (v2)
+Version 2 launches with 22+ professionally designed presets inspired by trending抖音/YouTube Shorts creators:
+- **Hormozi** - Bold uppercase with pop entrance (most popular)
+- **Ali Clean** - Clean Montserrat with active box highlight
+- **Karaoke** - Gradient sweep animation
+- **Typewriter** - Terminal-style text reveal
+- **Pop Bounce** - 4-color cycling active words
+- **Scribble Underline/Circle** - Hand-drawn highlight effects
+- **Marker Highlight** - Permanent marker aesthetic
+- **GFX Mentor** - Premium font pairing with keyword glow
+- **Karachi Neon** - Text with luminous outer glow
+- **Editorial Scribble** - First-word signature style
+- **Neo Type** - Staggered editorial layout
+- **Pro Type** - Italic serif with Anton keywords
+- **Goa Swirl** - Dotted swirl decorations
+- **Simple Rise** - Minimal upward entrance
+
+### New in v2
+- **22+ preset templates** (up from 8)
+- **Keyword glow** effects for premium look
+- **Editorial stagger layout** for three-tier hero text
+- **Scribble decorations** (underline, circle, marker, swirl)
+- **Collapsible UI panel** for better workspace organization
+- **Enhanced color cycling** with `alternateActiveFills`
+- **Keyword style overrides** (font, scale, glow, gradient)
+- **Arrow decorations** with directional support
 
 ### Granular Control
 The tool is very granular — you have complete control over:
@@ -51,12 +88,12 @@ No downloads needed. Everything runs in your browser using modern Web APIs like 
   - `core.ts`: transcript normalization (`normalize`), `.srt`/JSON parsing, chunking (`chunk`), and local keyword heuristic (`autoPickKeywords`).
   - `state.ts`: pure `getCaptionState(t, chunks, template)` lookup.
   - `layout.ts`: integer font-size shrink loop, strict Canvas 2D measurement, active-scale reservation, RTL flow, and `runLayoutSelfTest`.
-  - `decorations.ts`: procedural `mulberry32`-seeded scribble & highlight paths (`underline`, `circle`, `marker`, `arrow`, `strike`).
+  - `decorations.ts`: procedural `mulberry32`-seeded scribble & highlight paths (`underline`, `circle`, `marker`, `arrow`, `strike`, `dottedSwirl`).
   - `draw.ts`: pure `renderFrame(ctx, W, H, t, chunks, template, keywords)` renderer.
-  - `templates.ts`: plain JSON template definitions and the 8 built-in presets.
+  - `templates.ts`: plain JSON template definitions and the 22 built-in presets.
   - `ease.ts`, `prng.ts`, `demos.ts`.
-- `src/export/` — Deterministic frame-stepped PNG sequence `.zip` (`STORE` + CRC-32), WebCodecs VP9 alpha `.webm` (`webm-muxer`), and real-time composite video export.
-- `src/ui/` — React + Tailwind studio UI shell.
+- `src/export/` — Deterministic frame-stepped PNG sequence `.zip` (`STORE` + CRC-32), WebCodecs VP9 alpha `.webm` (`webm-muxer`), local command execution (`localCommands.ts`).
+- `src/ui/` — React + Tailwind studio UI shell (including `CollapsiblePanel` for organized workspace).
 
 ## Template JSON Fields
 
