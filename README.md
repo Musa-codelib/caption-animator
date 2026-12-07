@@ -1,6 +1,12 @@
 # Caption Animator
 
+# Caption Animator
+
 Browser-only kinetic caption generator that turns word-level transcripts (`.json` or `.srt`) into animated Canvas 2D captions with live preview and transparent alpha export (PNG `.zip` sequence, WebM VP9 with alpha, or burned-in composite video).
+
+## Preview
+
+![Caption Animator UI](public/assets/ui-screenshot.png)
 
 ## Stack
 

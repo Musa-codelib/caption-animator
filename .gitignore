@@ -10,5 +10,6 @@ coverage/
 *.tempmedia
 Thumbs.db
 
-# Public assets (for productiondeployments)
-public/assets/
+# Public assets (for production deployments)
+# Commented out for README screenshot
+# public/assets/
