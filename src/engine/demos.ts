@@ -75,3 +75,44 @@ export const ARABIC_MIXED_DEMO_RAW: RawWordInput[] = [
   { word: 'إِطَارٍ', start: 11.22, end: 11.78 },
   { word: 'Canvas.', start: 11.82, end: 12.5 },
 ];
+
+export const URDU_DEMO_RAW: RawWordInput[] = [
+  { word: 'آج', start: 0.2, end: 0.55 },
+  { word: 'ہم', start: 0.58, end: 0.85 },
+  { word: 'بات', start: 0.88, end: 1.25 },
+  { word: 'کریں', start: 1.28, end: 1.7 },
+  { word: 'گے', start: 1.72, end: 2.05 },
+  { word: 'کہ', start: 2.08, end: 2.3 },
+  { word: 'ویڈیو', start: 2.34, end: 2.9 },
+  { word: 'کیپشنز', start: 2.94, end: 3.6 },
+  // pause
+  { word: 'کیسے', start: 4.1, end: 4.5 },
+  { word: 'بنائیں', start: 4.54, end: 5.1 },
+  { word: '4K', start: 5.14, end: 5.6 },
+  { word: 'میں،', start: 5.64, end: 6.1 },
+  // pause
+  { word: 'بالکل', start: 6.6, end: 7.1 },
+  { word: 'آسان', start: 7.14, end: 7.6 },
+  { word: 'طریقے', start: 7.64, end: 8.15 },
+  { word: 'سے!', start: 8.18, end: 8.7 },
+];
+
+export const ROMAN_URDU_DEMO_RAW: RawWordInput[] = [
+  { word: 'Aaj', start: 0.2, end: 0.55 },
+  { word: 'hum', start: 0.58, end: 0.85 },
+  { word: 'baat', start: 0.88, end: 1.25 },
+  { word: 'karenge', start: 1.28, end: 1.9 },
+  { word: 'ke', start: 1.93, end: 2.15 },
+  { word: 'video', start: 2.18, end: 2.7 },
+  { word: 'captions', start: 2.74, end: 3.4 },
+  // pause
+  { word: 'kaise', start: 3.9, end: 4.3 },
+  { word: 'banayein', start: 4.34, end: 4.95 },
+  { word: '4K', start: 4.99, end: 5.45 },
+  { word: 'mein,', start: 5.49, end: 5.95 },
+  // pause
+  { word: 'bilkul', start: 6.45, end: 6.95 },
+  { word: 'aasan', start: 6.99, end: 7.45 },
+  { word: 'tareeqe', start: 7.49, end: 8.0 },
+  { word: 'se!', start: 8.03, end: 8.55 },
+];

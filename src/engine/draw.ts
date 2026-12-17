@@ -23,9 +23,52 @@ import {
 import { getCaptionState } from './state';
 import { CaptionTemplate } from './templates';
 
+export type OverlayPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right' | 'center';
+
+/** A logo or image drawn on every frame, under the captions. */
+export interface ImageOverlay {
+  image: CanvasImageSource;
+  /** Natural pixel size of the image, for keeping its aspect ratio. */
+  naturalWidth: number;
+  naturalHeight: number;
+  position: OverlayPosition;
+  /** Width as a fraction of the frame width (0.05–0.6). */
+  size: number;
+  /** 0–1 */
+  opacity: number;
+  /** Centre as a fraction of the frame, set by dragging on the preview. Overrides `position`. */
+  xFrac?: number;
+  yFrac?: number;
+}
+
+/** Where the overlay lands in a W×H frame (used for drawing and for hit-testing drags). */
+export function overlayRect(W: number, H: number, o: ImageOverlay) {
+  const w = W * o.size;
+  const h = (w * o.naturalHeight) / Math.max(1, o.naturalWidth);
+  const m = W * 0.04; // safe margin from the frame edge
+  const x =
+    o.xFrac !== undefined
+      ? o.xFrac * W - w / 2
+      : o.position.endsWith('left') ? m : o.position.endsWith('right') ? W - w - m : (W - w) / 2;
+  const y =
+    o.yFrac !== undefined
+      ? o.yFrac * H - h / 2
+      : o.position.startsWith('top') ? m : o.position.startsWith('bottom') ? H - h - m : (H - h) / 2;
+  return { x, y, w, h };
+}
+
 export interface RenderOptions {
   clear?: boolean;
   showLayoutBoxes?: boolean;
+  overlay?: ImageOverlay | null;
+}
+
+function drawImageOverlay(ctx: CanvasCtx2D, W: number, H: number, o: ImageOverlay): void {
+  const { x, y, w, h } = overlayRect(W, H, o);
+  ctx.save();
+  ctx.globalAlpha = o.opacity;
+  ctx.drawImage(o.image, x, y, w, h);
+  ctx.restore();
 }
 
 function drawRoundedRectPath(
@@ -281,6 +324,8 @@ export function renderFrame(
   if (shouldClear) {
     ctx.clearRect(0, 0, W, H);
   }
+
+  if (options?.overlay) drawImageOverlay(ctx, W, H, options.overlay);
 
   const state = getCaptionState(t, chunks, template);
 

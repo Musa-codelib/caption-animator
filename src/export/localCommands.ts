@@ -11,6 +11,9 @@ export interface LocalCommandParams {
   zipFilename: string;
   mediaName: string | null;
   mediaKind: 'audio' | 'video' | null;
+  /** Where the exported frames start in the source media (trim In / chunk start). */
+  mediaStartSec: number;
+  durationSec: number;
 }
 
 export interface OsCommandOutput {
@@ -49,7 +52,10 @@ export function detectDefaultOs(): TargetOs {
 }
 
 export function buildLocalOsCommand(params: LocalCommandParams): OsCommandOutput {
-  const { os, codec, width, height, fps, ratioSlug, zipFilename, mediaName, mediaKind } = params;
+  const { os, codec, width, height, fps, ratioSlug, zipFilename, mediaName, mediaKind, mediaStartSec, durationSec } =
+    params;
+  // Input-side seek keeps the source media aligned with frame_00001.
+  const mediaSeek = `-ss ${mediaStartSec.toFixed(3)} -t ${durationSec.toFixed(3)} `;
   const targetMedia = mediaName ?? 'your_video.mp4';
   const stem = getFileStem(targetMedia);
   const tmpDir = `_cap_frames_${ratioSlug}_${fps}fps`;
@@ -127,11 +133,11 @@ export function buildLocalOsCommand(params: LocalCommandParams): OsCommandOutput
     if (mediaKind === 'audio') {
       renderTitle = `All-in-one command → MP4 with ${targetMedia}`;
       compatibilityNote = `Combines a ${width}×${height} dark backdrop, your animated captions, and audio track "${targetMedia}" into a ready-to-share H.264 MP4.`;
-      ffmpegArgs = `ffmpeg -y -f lavfi -i "color=c=#0A0B0E:s=${width}x${height}:r=${fps}" -framerate ${fps} -i "${framePattern}" -i "${mediaRef}" -filter_complex "[0:v][1:v]overlay=0:0:shortest=1[v]" -map "[v]" -map 2:a -c:v libx264 -pix_fmt yuv420p -crf 18 -c:a aac -b:a 192k -shortest "${outRef}"`;
+      ffmpegArgs = `ffmpeg -y -f lavfi -i "color=c=#0A0B0E:s=${width}x${height}:r=${fps}" -framerate ${fps} -i "${framePattern}" ${mediaSeek}-i "${mediaRef}" -filter_complex "[0:v][1:v]overlay=0:0:shortest=1[v]" -map "[v]" -map 2:a -c:v libx264 -pix_fmt yuv420p -crf 18 -c:a aac -b:a 192k -shortest "${outRef}"`;
     } else {
       renderTitle = `All-in-one command → Burn onto ${targetMedia}`;
       compatibilityNote = `Crops/scales "${targetMedia}" to ${width}×${height}, overlays the captions frame-by-frame, and keeps original audio in a social-ready H.264 MP4.`;
-      ffmpegArgs = `ffmpeg -y -i "${mediaRef}" -framerate ${fps} -i "${framePattern}" -filter_complex "[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}[bg];[bg][1:v]overlay=0:0:shortest=1[v]" -map "[v]" -map 0:a? -c:v libx264 -pix_fmt yuv420p -crf 18 -c:a aac -b:a 192k "${outRef}"`;
+      ffmpegArgs = `ffmpeg -y ${mediaSeek}-i "${mediaRef}" -framerate ${fps} -i "${framePattern}" -filter_complex "[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}[bg];[bg][1:v]overlay=0:0:shortest=1[v]" -map "[v]" -map 0:a? -c:v libx264 -pix_fmt yuv420p -crf 18 -c:a aac -b:a 192k "${outRef}"`;
     }
   }
 

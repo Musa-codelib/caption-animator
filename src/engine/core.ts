@@ -121,6 +121,89 @@ function extractRawWordList(input: unknown): { list: RawWordInput[]; format: 'ar
   throw new Error('Unrecognized transcript JSON. Expected an array of words or { segments: [{ words }] }.');
 }
 
+/**
+ * Apply a spelling fix to one word: empty text deletes it, text with spaces splits it
+ * into several words sharing the original time slot (weighted by length).
+ */
+export function editWordText(words: Word[], wordId: string, newText: string): Word[] {
+  const idx = words.findIndex((w) => w.id === wordId);
+  if (idx < 0) return words;
+  const old = words[idx];
+  const parts = newText.trim().split(/\s+/).filter(Boolean);
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  let t = old.start;
+  const replacement = parts.map((text, i) => {
+    const end = i === parts.length - 1 ? old.end : t + ((old.end - old.start) * text.length) / total;
+    const w: Word = {
+      id: i === 0 ? old.id : `${old.id}_${i}_${Date.now().toString(36)}`,
+      text,
+      bare: toBareWord(text),
+      start: t,
+      end,
+      rtl: containsArabicScript(text),
+    };
+    t = end;
+    return w;
+  });
+  return [...words.slice(0, idx), ...replacement, ...words.slice(idx + 1)];
+}
+
+export const MIN_WORD_SEC = 0.05;
+
+/**
+ * Retime one word. Clamped between its neighbours so word order never changes
+ * and timings never overlap; keeps at least MIN_WORD_SEC of duration.
+ */
+export function setWordTiming(words: Word[], wordId: string, start: number, end: number): Word[] {
+  const idx = words.findIndex((w) => w.id === wordId);
+  if (idx < 0 || !Number.isFinite(start) || !Number.isFinite(end)) return words;
+  const lo = idx > 0 ? words[idx - 1].end : 0;
+  const hi = idx < words.length - 1 ? words[idx + 1].start : Infinity;
+  const s = Math.min(Math.max(start, lo), Math.max(lo, hi - MIN_WORD_SEC));
+  const e = Math.min(Math.max(end, s + MIN_WORD_SEC), Math.max(s + MIN_WORD_SEC, hi));
+  if (s === words[idx].start && e === words[idx].end) return words;
+  const next = words.slice();
+  next[idx] = { ...words[idx], start: s, end: e };
+  return next;
+}
+
+/**
+ * Carry per-chunk position overrides across a re-chunk: each new chunk inherits the
+ * override of the old chunk that holds most of its words (word ids survive edits).
+ */
+export function remapChunkOverrides<T>(
+  oldChunks: Chunk[],
+  newChunks: Chunk[],
+  overrides: Record<string, T> | undefined
+): Record<string, T> | undefined {
+  if (!overrides || Object.keys(overrides).length === 0) return overrides;
+  const oldChunkOfWord = new Map<string, string>();
+  for (const c of oldChunks) for (const w of c.words) oldChunkOfWord.set(w.id, c.id);
+  const result: Record<string, T> = {};
+  for (const c of newChunks) {
+    const votes = new Map<string, number>();
+    for (const w of c.words) {
+      const from = oldChunkOfWord.get(w.id);
+      if (from) votes.set(from, (votes.get(from) ?? 0) + 1);
+    }
+    let best: string | null = null;
+    let bestVotes = 0;
+    for (const [id, n] of votes) {
+      if (n > bestVotes) {
+        best = id;
+        bestVotes = n;
+      }
+    }
+    if (best && overrides[best]) result[c.id] = overrides[best];
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+/** Serialize words back to the JSON format the transcript box accepts. */
+export function wordsToRawInput(words: Word[]): string {
+  return JSON.stringify(words.map((w) => ({ word: w.text, start: w.start, end: w.end })), null, 2);
+}
+
 export function normalize(input: unknown): NormalizedTranscript {
   const { list } = extractRawWordList(input);
   const words: Word[] = [];

@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { Chunk, KeywordsMap } from '../engine/core';
 import { AspectRatioOption } from '../engine/demos';
+import { ImageOverlay } from '../engine/draw';
 import { CaptionTemplate } from '../engine/templates';
 import {
   checkWebMAlphaSupport,
@@ -20,6 +21,7 @@ import {
   exportPngZip,
   exportWebMAlpha,
   ExportProgress,
+  ExportRange,
   getBurnInSupportedMimeType,
   WebMAlphaSupport,
 } from '../export/exporter';
@@ -36,10 +38,14 @@ interface ExportDialogProps {
   onClose: () => void;
   aspectRatio: AspectRatioOption;
   chunks: Chunk[];
-  duration: number;
+  /** Whole clip, or the trimmed In/Out section. */
+  fullRange: ExportRange;
+  trimmed: boolean;
   currentChunk: Chunk | null;
   template: CaptionTemplate;
   keywords: KeywordsMap;
+  /** Logo/image drawn on every exported frame. */
+  overlay: ImageOverlay | null;
   videoEl: HTMLVideoElement | null;
   hasVideo: boolean;
   mediaName: string | null;
@@ -60,16 +66,18 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   onClose,
   aspectRatio,
   chunks,
-  duration,
+  fullRange,
+  trimmed,
   currentChunk,
   template,
   keywords,
+  overlay,
   videoEl,
   hasVideo,
   mediaName,
   mediaKind,
 }) => {
-  const [category, setCategory] = useState<ExportCategory>('local');
+  const [category, setCategory] = useState<ExportCategory>('web');
   const [webFormat, setWebFormat] = useState<WebExportFormat>('webm-alpha');
   const [fps, setFps] = useState<24 | 25 | 30 | 60>(30);
   const [rangeMode, setRangeMode] = useState<'full' | 'chunk'>('full');
@@ -105,11 +113,35 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
     }
   }, [hasVideo, webFormat]);
 
+  // Default to an MP4 with captions burned in whenever there is a video to burn into.
+  const canBurn = hasVideo && (typeof VideoEncoder !== 'undefined' || typeof MediaRecorder !== 'undefined');
+  useEffect(() => {
+    if (open && canBurn) {
+      setCategory('web');
+      setWebFormat('burn-video');
+    }
+  }, [open, canBurn]);
+
+  const activeChunk = currentChunk ?? chunks[0] ?? null;
+  const effectiveRange =
+    rangeMode === 'chunk' && activeChunk
+      ? {
+          startSec: activeChunk.start,
+          endSec: activeChunk.end + Math.max(0.05, template.holdSec),
+        }
+      : {
+          startSec: fullRange.startSec,
+          endSec: Math.max(fullRange.startSec + 0.2, fullRange.endSec),
+        };
+
+  const rangeDuration = Math.max(0.05, effectiveRange.endSec - effectiveRange.startSec);
   const ratioSlug = aspectRatio.id.replace(':', 'x');
   const zipFilename = `captions_${ratioSlug}_${fps}fps.zip`;
   const webmFilename = `captions_alpha_${ratioSlug}_${fps}fps.webm`;
   const burnMime = getBurnInSupportedMimeType(true) ?? getBurnInSupportedMimeType(false);
-  const burnExt: 'mp4' | 'webm' = burnMime?.includes('mp4') ? 'mp4' : 'webm';
+  // WebCodecs present → frame-accurate H.264 MP4 encoder is used (see exportBurnIntoVideo)
+  const burnExt: 'mp4' | 'webm' =
+    typeof VideoEncoder !== 'undefined' || burnMime?.includes('mp4') ? 'mp4' : 'webm';
 
   const effectiveFormat: 'png-zip' | 'webm-alpha' | 'burn-video' =
     category === 'local' ? 'png-zip' : webFormat;
@@ -127,6 +159,8 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           zipFilename,
           mediaName,
           mediaKind,
+          mediaStartSec: effectiveRange.startSec,
+          durationSec: rangeDuration,
         })
       ),
     [
@@ -139,24 +173,13 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
       zipFilename,
       mediaName,
       mediaKind,
+      effectiveRange.startSec,
+      rangeDuration,
     ]
   );
 
   if (!open) return null;
 
-  const activeChunk = currentChunk ?? chunks[0] ?? null;
-  const effectiveRange =
-    rangeMode === 'chunk' && activeChunk
-      ? {
-          startSec: activeChunk.start,
-          endSec: activeChunk.end + Math.max(0.05, template.holdSec),
-        }
-      : {
-          startSec: 0,
-          endSec: Math.max(0.2, duration),
-        };
-
-  const rangeDuration = Math.max(0.05, effectiveRange.endSec - effectiveRange.startSec);
   const stats = estimateExportStats({
     format: effectiveFormat,
     width: aspectRatio.width,
@@ -165,7 +188,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
     durationSec: rangeDuration,
   });
 
-  const burnSupported = hasVideo && Boolean(burnMime);
+  const burnSupported = hasVideo && (Boolean(burnMime) || typeof VideoEncoder !== 'undefined');
 
   const toggleOs = (os: TargetOs) => {
     setSelectedOses((prev) => {
@@ -226,6 +249,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           chunks,
           template,
           keywords,
+          overlay,
           signal: controller.signal,
           onProgress: setProgress,
         });
@@ -242,6 +266,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           chunks,
           template,
           keywords,
+          overlay,
           signal: controller.signal,
           onProgress: setProgress,
         });
@@ -258,6 +283,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           chunks,
           template,
           keywords,
+          overlay,
           signal: controller.signal,
           onProgress: setProgress,
         });
@@ -413,7 +439,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  Full
+                  {trimmed ? 'Trimmed' : 'Full'}
                 </button>
                 <button
                   type="button"
@@ -514,7 +540,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                       {!hasVideo
                         ? 'Attach a video file in the left panel ("Aspect Ratio & Media") to enable Burn into Video.'
                         : burnExt === 'mp4'
-                        ? `Re-encodes "${mediaName ?? 'your video'}" + captions in real time at 16 Mbps into an .mp4 file (DaVinci Resolve, Premiere & CapCut ready). File size may differ from the original clip; for lossless original-video burn-in, use Local Editors.`
+                        ? `Re-encodes "${mediaName ?? 'your video'}" + captions frame by frame into a high-bitrate H.264 .mp4 with original audio (DaVinci Resolve, Premiere & CapCut ready). File size may differ from the original clip; for lossless original-video burn-in, use Local Editors.`
                         : `This browser only records .webm, which DaVinci Resolve cannot import natively. Use Local Editors (.zip + FFmpeg) for full-quality .mp4 or ProRes .mov.`}
                     </div>
                     {hasVideo && (

@@ -12,7 +12,7 @@ export interface FontWeightOption {
 export interface FontCatalogEntry {
   value: string;
   label: string;
-  category: 'Display' | 'Sans' | 'Serif' | 'Script' | 'Mono' | 'Arabic';
+  category: 'Display' | 'Sans' | 'Serif' | 'Script' | 'Mono' | 'Arabic' | 'Urdu';
   weights: FontWeightOption[];
   hasItalic: boolean;
   defaultWeight: number;
@@ -168,6 +168,22 @@ export const LATIN_FONT_CATALOG: FontCatalogEntry[] = [
 
 export const RTL_FONT_CATALOG: FontCatalogEntry[] = [
   {
+    value: 'Noto Nastaliq Urdu',
+    label: 'Noto Nastaliq Urdu (Urdu Nastaliq)',
+    category: 'Urdu',
+    weights: [W[400], W[500], W[600], W[700]],
+    hasItalic: false,
+    defaultWeight: 700,
+  },
+  {
+    value: 'Gulzar',
+    label: 'Gulzar (Urdu Nastaliq Display)',
+    category: 'Urdu',
+    weights: [W[400]],
+    hasItalic: false,
+    defaultWeight: 400,
+  },
+  {
     value: 'Amiri',
     label: 'Amiri (Classical Naskh)',
     category: 'Arabic',
@@ -255,6 +271,8 @@ const REQUIRED_FONT_SPECS = [
   '700 48px "Cairo"',
   '700 48px "Tajawal"',
   '700 48px "Noto Kufi Arabic"',
+  '700 48px "Noto Nastaliq Urdu"',
+  '400 48px "Gulzar"',
   '700 48px "Caveat"',
   '700 48px "JetBrains Mono"',
   '700 48px "Playfair Display"',

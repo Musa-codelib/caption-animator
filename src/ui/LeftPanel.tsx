@@ -4,10 +4,13 @@ import {
   Edit3,
   FileText,
   Film,
+  ImagePlus,
   PenTool,
+  Redo2,
   Sparkles,
   Trash2,
   Type,
+  Undo2,
   Upload,
   X,
 } from 'lucide-react';
@@ -20,9 +23,11 @@ import {
   Word,
 } from '../engine/core';
 import { ASPECT_RATIOS, AspectRatioOption } from '../engine/demos';
+import { ImageOverlay, OverlayPosition } from '../engine/draw';
 import { CaptionTemplate } from '../engine/templates';
 import { CollapsiblePanel } from './CollapsiblePanel';
 import { getFontEntry, LATIN_FONT_CATALOG, snapFontWeight } from './fonts';
+import { SttEngine, SttLanguage, transcribeMedia } from '../transcribe';
 
 interface LeftPanelProps {
   rawInput: string;
@@ -30,8 +35,6 @@ interface LeftPanelProps {
   onApplyRawInput: (text: string) => void;
   inputError: string | null;
   approximateTimings: boolean;
-  onLoadEnglishDemo: () => void;
-  onLoadArabicDemo: () => void;
   aspectRatio: AspectRatioOption;
   onAspectRatioChange: (ar: AspectRatioOption) => void;
   chunkOptions: ChunkOptions;
@@ -47,12 +50,18 @@ interface LeftPanelProps {
   onAutoPickKeywords: () => void;
   onClearKeywords: () => void;
   onSetWordKeyword: (wordId: string, config: KeywordConfig | null) => void;
-  onUpdateWordText: (wordId: string, newText: string) => void;
+  onEditWord: (wordId: string, newText: string, start: number, end: number) => void;
+  onUndoWordEdit: () => void;
+  onRedoWordEdit: () => void;
+  canUndoWordEdit: boolean;
+  canRedoWordEdit: boolean;
   activeWordId: string | null;
   onSeek: (t: number) => void;
-  mediaInfo: { name: string; kind: 'audio' | 'video' } | null;
+  mediaInfo: { name: string; kind: 'audio' | 'video'; url: string } | null;
   onUploadMedia: (file: File) => void;
   onClearMedia: () => void;
+  logo: LogoOverlay | null;
+  onLogoChange: (next: LogoOverlay | null) => void;
   showVideoBehind: boolean;
   onShowVideoBehindChange: (show: boolean) => void;
 }
@@ -64,6 +73,16 @@ const SCRIBBLE_TYPES: { id: DecorationType; label: string }[] = [
   { id: 'arrow', label: 'Arrow' },
   { id: 'strike', label: 'Strike' },
   { id: 'dottedSwirl', label: 'Swirl' },
+];
+
+type LogoOverlay = ImageOverlay & { name: string };
+
+const LOGO_POSITIONS: { id: OverlayPosition; icon: string; label: string }[] = [
+  { id: 'top-left', icon: '↖', label: 'Top left' },
+  { id: 'top-right', icon: '↗', label: 'Top right' },
+  { id: 'center', icon: '●', label: 'Center' },
+  { id: 'bottom-left', icon: '↙', label: 'Bottom left' },
+  { id: 'bottom-right', icon: '↘', label: 'Bottom right' },
 ];
 
 const QUICK_COLORS = ['#F59E0B', '#C81E1E', '#FFE600', '#38BDF8', '#4ADE80', '#A78BFA'];
@@ -86,8 +105,6 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
   onApplyRawInput,
   inputError,
   approximateTimings,
-  onLoadEnglishDemo,
-  onLoadArabicDemo,
   aspectRatio,
   onAspectRatioChange,
   chunkOptions,
@@ -103,21 +120,37 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
   onAutoPickKeywords,
   onClearKeywords,
   onSetWordKeyword,
-  onUpdateWordText,
+  onEditWord,
+  onUndoWordEdit,
+  onRedoWordEdit,
+  canUndoWordEdit,
+  canRedoWordEdit,
   activeWordId,
   onSeek,
   mediaInfo,
   onUploadMedia,
   onClearMedia,
+  logo,
+  onLogoChange,
   showVideoBehind,
   onShowVideoBehindChange,
 }) => {
   const transcriptFileRef = useRef<HTMLInputElement | null>(null);
   const mediaFileRef = useRef<HTMLInputElement | null>(null);
+  const logoFileRef = useRef<HTMLInputElement | null>(null);
+  const [logoError, setLogoError] = useState<string | null>(null);
   const [showPasteBox, setShowPasteBox] = useState(false);
   const [selectedWordId, setSelectedWordId] = useState<string | null>(null);
   const [editingWordId, setEditingWordId] = useState<string | null>(null);
   const [editingValue, setEditingValue] = useState('');
+  const [editingStart, setEditingStart] = useState('');
+  const [editingEnd, setEditingEnd] = useState('');
+  // Guards against double commits (blur + Enter/✓) and commits after Escape.
+  const editSessionRef = useRef<string | null>(null);
+  const [sttLanguage, setSttLanguage] = useState<SttLanguage>('ur');
+  const [sttEngine, setSttEngine] = useState<SttEngine>('whisper');
+  const [sttStatus, setSttStatus] = useState<string | null>(null);
+  const [sttError, setSttError] = useState<string | null>(null);
   const [openSections, setOpenSections] = useState({
     transcript: true,
     media: true,
@@ -146,11 +179,52 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
     e.target.value = '';
   };
 
+  const handleLogoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setLogoError(null);
+    try {
+      const image = await createImageBitmap(file);
+      onLogoChange({
+        name: file.name,
+        image,
+        naturalWidth: image.width,
+        naturalHeight: image.height,
+        // Keep the current placement when replacing the image.
+        position: logo?.position ?? 'top-right',
+        size: logo?.size ?? 0.2,
+        opacity: logo?.opacity ?? 1,
+        xFrac: logo?.xFrac,
+        yFrac: logo?.yFrac,
+      });
+    } catch {
+      setLogoError('Could not read this image. Use a PNG, JPG or WebP file.');
+    }
+  };
+
   const handleMediaFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     onUploadMedia(file);
+    setSttError(null);
     e.target.value = '';
+  };
+
+  const handleTranscribe = async () => {
+    if (!mediaInfo) return;
+    setSttError(null);
+    try {
+      const media = await (await fetch(mediaInfo.url)).blob();
+      const words = await transcribeMedia(media, sttLanguage, sttEngine, setSttStatus);
+      const text = JSON.stringify(words, null, 2);
+      onRawInputChange(text);
+      onApplyRawInput(text);
+    } catch (err) {
+      setSttError(err instanceof Error ? err.message : 'Transcription failed.');
+    } finally {
+      setSttStatus(null);
+    }
   };
 
   const presetUsesKeywordStyle = Boolean(
@@ -267,18 +341,37 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
     commitWordConfig(word.id, wordIdxInChunk, { ...base, ...patch });
   };
 
+  const fmtSec = (v: number) => v.toFixed(2);
+
   const startEditingWord = (word: Word, e: React.MouseEvent) => {
     e.stopPropagation();
-    setEditingWordId(word.id);
-    setEditingValue(word.text);
+    // Chunk words may have punctuation stripped for display; edit the original.
+    const raw = words.find((w) => w.id === word.id) ?? word;
+    editSessionRef.current = raw.id;
+    setEditingWordId(raw.id);
+    setEditingValue(raw.text);
+    setEditingStart(fmtSec(raw.start));
+    setEditingEnd(fmtSec(raw.end));
     setSelectedWordId(null);
   };
 
-  const commitWordEdit = (wordId: string) => {
-    if (editingValue.trim()) {
-      onUpdateWordText(wordId, editingValue.trim());
-    }
+  const closeWordEdit = () => {
+    editSessionRef.current = null;
     setEditingWordId(null);
+  };
+
+  const commitWordEdit = (wordId: string, text = editingValue) => {
+    if (editSessionRef.current !== wordId) return;
+    const raw = words.find((w) => w.id === wordId);
+    closeWordEdit();
+    if (!raw) return;
+    // Untouched (or invalid) time fields keep the exact original, not the 2-decimal display.
+    const parseSec = (str: string, orig: number) => {
+      if (str.trim() === '' || str === fmtSec(orig)) return orig;
+      const n = Number(str);
+      return Number.isFinite(n) ? n : orig;
+    };
+    onEditWord(wordId, text, parseSec(editingStart, raw.start), parseSec(editingEnd, raw.end));
   };
 
   const keywordCount = Object.keys(keywords).length;
@@ -333,23 +426,6 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
           </>
         }
       >
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={onLoadEnglishDemo}
-            className="px-3 py-1.5 text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 rounded transition-colors whitespace-nowrap truncate"
-          >
-            Demo: English (30w)
-          </button>
-          <button
-            type="button"
-            onClick={onLoadArabicDemo}
-            className="px-3 py-1.5 text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 rounded transition-colors whitespace-nowrap truncate"
-          >
-            Demo: Arabic + EN
-          </button>
-        </div>
-
         {showPasteBox && (
           <div className="space-y-2 pt-1">
             <textarea
@@ -474,6 +550,148 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                   <span>Show behind</span>
                 </label>
               )}
+            </div>
+          )}
+
+          {mediaInfo && (
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={sttLanguage}
+                  onChange={(e) => setSttLanguage(e.target.value as SttLanguage)}
+                  disabled={sttStatus !== null}
+                  aria-label="Spoken language"
+                  className="px-2 py-1.5 text-xs text-slate-200 bg-white/5 border border-white/10 rounded"
+                >
+                  <option value="ur">Urdu (اردو)</option>
+                  <option value="roman">Roman Urdu</option>
+                  <option value="en">English</option>
+                  <option value="auto">Auto-detect</option>
+                </select>
+                <select
+                  value={sttEngine}
+                  onChange={(e) => setSttEngine(e.target.value as SttEngine)}
+                  disabled={sttStatus !== null}
+                  aria-label="Transcription engine"
+                  className="px-2 py-1.5 text-xs text-slate-200 bg-white/5 border border-white/10 rounded"
+                >
+                  <option value="whisper">Whisper</option>
+                  <option value="assembly">AssemblyAI</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={handleTranscribe}
+                  disabled={sttStatus !== null}
+                  className="flex-1 px-2.5 py-1.5 text-xs font-medium text-slate-900 bg-amber-400 hover:bg-amber-300 disabled:opacity-60 rounded transition-colors flex items-center justify-center gap-1.5"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {sttStatus ?? 'Auto-generate captions'}
+                </button>
+              </div>
+              {sttError && (
+                <p role="alert" className="text-xs text-rose-400">
+                  {sttError}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-2 pt-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-300">Logo / Image</span>
+            <div className="flex items-center gap-1.5">
+              {logo && (
+                <button
+                  type="button"
+                  onClick={() => onLogoChange(null)}
+                  className="p-1 text-slate-400 hover:text-rose-400 rounded transition-colors"
+                  title="Remove logo"
+                  aria-label="Remove logo"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => logoFileRef.current?.click()}
+                className="px-2.5 py-1 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 rounded transition-colors whitespace-nowrap flex items-center gap-1.5"
+              >
+                <ImagePlus className="w-3.5 h-3.5" />
+                {logo ? 'Replace' : 'Add Logo'}
+              </button>
+              <input
+                ref={logoFileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                onChange={handleLogoFile}
+                className="hidden"
+              />
+            </div>
+          </div>
+
+          {logoError && (
+            <p role="alert" className="text-xs text-rose-400">
+              {logoError}
+            </p>
+          )}
+
+          {logo && (
+            <div className="space-y-2.5">
+              <div className="text-xs text-slate-300 bg-white/[0.03] border border-white/10 rounded px-2.5 py-1.5 truncate">
+                {logo.name}
+              </div>
+              <div className="grid grid-cols-5 gap-1" role="group" aria-label="Logo position">
+                {LOGO_POSITIONS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => onLogoChange({ ...logo, position: p.id, xFrac: undefined, yFrac: undefined })}
+                    aria-pressed={logo.position === p.id}
+                    aria-label={p.label}
+                    title={p.label}
+                    className={`py-1 text-sm rounded transition-colors ${
+                      logo.position === p.id
+                        ? 'bg-amber-400 text-slate-900'
+                        : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                    }`}
+                  >
+                    {p.icon}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-x-3">
+                <label className="space-y-1 text-xs">
+                  <div className="flex justify-between text-slate-400">
+                    <span>Size</span>
+                    <span className="font-mono-tabular text-slate-200">{Math.round(logo.size * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.05}
+                    max={0.6}
+                    step={0.01}
+                    value={logo.size}
+                    onChange={(e) => onLogoChange({ ...logo, size: Number(e.target.value) })}
+                    className="w-full"
+                  />
+                </label>
+                <label className="space-y-1 text-xs">
+                  <div className="flex justify-between text-slate-400">
+                    <span>Opacity</span>
+                    <span className="font-mono-tabular text-slate-200">{Math.round(logo.opacity * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.1}
+                    max={1}
+                    step={0.05}
+                    value={logo.opacity}
+                    onChange={(e) => onLogoChange({ ...logo, opacity: Number(e.target.value) })}
+                    className="w-full"
+                  />
+                </label>
+              </div>
             </div>
           )}
         </div>
@@ -605,6 +823,26 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
           <>
             <button
               type="button"
+              onClick={onUndoWordEdit}
+              disabled={!canUndoWordEdit}
+              className="p-1 text-slate-400 hover:text-white disabled:opacity-30 disabled:hover:text-slate-400 transition-colors"
+              aria-label="Undo word edit"
+              title="Undo word edit (Ctrl+Z)"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onRedoWordEdit}
+              disabled={!canRedoWordEdit}
+              className="p-1 text-slate-400 hover:text-white disabled:opacity-30 disabled:hover:text-slate-400 transition-colors"
+              aria-label="Redo word edit"
+              title="Redo word edit (Ctrl+Shift+Z / Ctrl+Y)"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
               onClick={onAutoPickKeywords}
               className="px-2 py-1 text-[11px] font-medium text-amber-300 bg-amber-400/10 hover:bg-amber-400/20 border border-amber-400/25 rounded transition-colors whitespace-nowrap flex items-center gap-1"
             >
@@ -733,23 +971,67 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                           : kw?.color ?? '#38BDF8';
 
                       return (
-                        <div key={word.id} className="relative">
+                        <div key={word.id} className={`relative ${isEditing ? 'basis-full' : ''}`}>
                           {isEditing ? (
-                            <div className="flex items-center gap-1 bg-[#090B0F] border border-amber-400 rounded px-1.5 py-0.5">
+                            <div
+                              dir="ltr"
+                              onBlur={(e) => {
+                                // Clicking away saves; moving between the fields of this box doesn't.
+                                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                  commitWordEdit(word.id);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') commitWordEdit(word.id);
+                                if (e.key === 'Escape') closeWordEdit();
+                              }}
+                              className="flex flex-wrap items-center gap-1.5 bg-[#090B0F] border border-amber-400 rounded px-1.5 py-1"
+                            >
                               <input
                                 type="text"
                                 autoFocus
                                 dir={word.rtl ? 'rtl' : 'ltr'}
                                 value={editingValue}
                                 onChange={(e) => setEditingValue(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') commitWordEdit(word.id);
-                                  if (e.key === 'Escape') setEditingWordId(null);
-                                }}
-                                className="w-24 bg-transparent text-xs text-white focus:outline-none"
+                                aria-label="Word text"
+                                title="Use spaces to split into several words; leave empty to delete"
+                                className="flex-1 min-w-[6rem] bg-transparent text-xs text-white focus:outline-none"
                               />
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={editingStart}
+                                onChange={(e) => setEditingStart(e.target.value)}
+                                aria-label="Start time in seconds"
+                                title="Start (s). Kept between the previous and next word."
+                                className="w-16 bg-[#12151C] border border-white/10 rounded px-1 text-[11px] font-mono-tabular text-slate-200 focus:outline-none focus:border-amber-400"
+                              />
+                              <span className="text-[11px] text-slate-500">–</span>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={editingEnd}
+                                onChange={(e) => setEditingEnd(e.target.value)}
+                                aria-label="End time in seconds"
+                                title="End (s). Kept between the previous and next word."
+                                className="w-16 bg-[#12151C] border border-white/10 rounded px-1 text-[11px] font-mono-tabular text-slate-200 focus:outline-none focus:border-amber-400"
+                              />
+                              <span className="text-[11px] text-slate-500">s</span>
                               <button
                                 type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => commitWordEdit(word.id, '')}
+                                className="text-rose-400 hover:text-rose-300"
+                                aria-label="Delete word"
+                                title="Delete word"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
                                 onClick={() => commitWordEdit(word.id)}
                                 className="text-emerald-400 hover:text-emerald-300"
                                 aria-label="Save word"
@@ -773,7 +1055,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                                 type="button"
                                 onClick={() => {
                                   onSeek(word.start);
-                                  setEditingWordId(null);
+                                  if (editingWordId) commitWordEdit(editingWordId);
                                   setSelectedWordId((prev) =>
                                     prev === word.id ? null : word.id
                                   );

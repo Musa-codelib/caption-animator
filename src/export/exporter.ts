@@ -6,8 +6,9 @@
  */
 
 import { ArrayBufferTarget, Muxer } from 'webm-muxer';
+import { ArrayBufferTarget as Mp4Target, Muxer as Mp4Muxer } from 'mp4-muxer';
 import { Chunk, KeywordsMap } from '../engine/core';
-import { renderFrame } from '../engine/draw';
+import { ImageOverlay, renderFrame } from '../engine/draw';
 import { CaptionTemplate } from '../engine/templates';
 import { buildStoreZip, ZipEntryInput } from './zip';
 
@@ -95,10 +96,11 @@ export async function exportPngZip(params: {
   chunks: readonly Chunk[];
   template: CaptionTemplate;
   keywords: KeywordsMap;
+  overlay?: ImageOverlay | null;
   signal: AbortSignal;
   onProgress: (progress: ExportProgress) => void;
 }): Promise<Blob> {
-  const { width, height, fps, range, chunks, template, keywords, signal, onProgress } = params;
+  const { width, height, fps, range, chunks, template, keywords, overlay, signal, onProgress } = params;
   const duration = Math.max(0.05, range.endSec - range.startSec);
   const totalFrames = Math.max(1, Math.ceil(duration * fps));
   const { canvas, ctx } = createExportCanvas(width, height);
@@ -111,7 +113,7 @@ export async function exportPngZip(params: {
     }
 
     const t = range.startSec + i / fps;
-    renderFrame(ctx, width, height, t, chunks, template, keywords, { clear: true });
+    renderFrame(ctx, width, height, t, chunks, template, keywords, { clear: true, overlay });
 
     const pngBytes = await canvasToPngUint8Array(canvas);
     entries.push({
@@ -181,10 +183,11 @@ export async function exportWebMAlpha(params: {
   chunks: readonly Chunk[];
   template: CaptionTemplate;
   keywords: KeywordsMap;
+  overlay?: ImageOverlay | null;
   signal: AbortSignal;
   onProgress: (progress: ExportProgress) => void;
 }): Promise<Blob> {
-  const { width, height, fps, range, chunks, template, keywords, signal, onProgress } = params;
+  const { width, height, fps, range, chunks, template, keywords, overlay, signal, onProgress } = params;
   const support = await checkWebMAlphaSupport(width, height, fps);
   if (!support.supported || !support.codec) {
     throw new Error(support.reason || 'WebM alpha export is unsupported in this browser.');
@@ -237,7 +240,7 @@ export async function exportWebMAlpha(params: {
       }
 
       const t = range.startSec + i / fps;
-      renderFrame(ctx, width, height, t, chunks, template, keywords, { clear: true });
+      renderFrame(ctx, width, height, t, chunks, template, keywords, { clear: true, overlay });
 
       const timestampUs = i * frameDurationUs;
       const frame = new VideoFrame(canvas, {
@@ -329,6 +332,255 @@ function hasMp4MdatAtom(bytes: Uint8Array): boolean {
   return false;
 }
 
+const AVC_CODECS = ['avc1.640034', 'avc1.640033', 'avc1.4d0034', 'avc1.42e034'];
+
+function burnBitrate(width: number, height: number, fps: number): number {
+  // ~0.3 bits/pixel: visually lossless-ish for captions + footage (1080x1920@30 ≈ 18.7 Mbps)
+  return Math.max(8_000_000, Math.round(width * height * fps * 0.3));
+}
+
+async function pickAvcCodec(width: number, height: number, fps: number): Promise<string | null> {
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return null;
+  for (const codec of AVC_CODECS) {
+    try {
+      const res = await VideoEncoder.isConfigSupported({
+        codec,
+        width,
+        height,
+        framerate: fps,
+        bitrate: burnBitrate(width, height, fps),
+      });
+      if (res.supported) return codec;
+    } catch {
+      // try next profile
+    }
+  }
+  return null;
+}
+
+/** Decodes the media's audio track (null if none / undecodable). */
+async function decodeMediaAudio(src: string): Promise<AudioBuffer | null> {
+  if (!src || typeof OfflineAudioContext === 'undefined') return null;
+  try {
+    const bytes = await (await fetch(src)).arrayBuffer();
+    return await new OfflineAudioContext(2, 1, 48_000).decodeAudioData(bytes);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A decoder hiccup leaves the element in an error state until it is reloaded
+ * (Chrome's hardware decoder does this on some phone clips). load() clears it.
+ */
+async function reloadVideo(videoEl: HTMLVideoElement): Promise<void> {
+  videoEl.load();
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      videoEl.removeEventListener('loadeddata', done);
+      videoEl.removeEventListener('error', done);
+      resolve();
+    };
+    const timer = setTimeout(done, 10_000);
+    videoEl.addEventListener('loadeddata', done);
+    videoEl.addEventListener('error', done);
+  });
+}
+
+/** Resolves true once the frame is ready, false if the seek errored or the browser never answered. */
+function seekVideo(videoEl: HTMLVideoElement, t: number, timeoutMs = 4000): Promise<boolean> {
+  if (Math.abs(videoEl.currentTime - t) < 1e-4 && videoEl.readyState >= 2) return Promise.resolve(true);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(false);
+    }, timeoutMs);
+    const onSeeked = () => {
+      cleanup();
+      resolve(true);
+    };
+    const onError = () => {
+      cleanup();
+      resolve(false); // caller reloads the element and retries
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      videoEl.removeEventListener('seeked', onSeeked);
+      videoEl.removeEventListener('error', onError);
+    };
+    videoEl.addEventListener('seeked', onSeeked);
+    videoEl.addEventListener('error', onError);
+    videoEl.currentTime = t;
+  });
+}
+
+/**
+ * Frame-accurate burn-in: seeks the video to every frame, composites captions, and encodes
+ * H.264 (+ AAC from the source audio) with WebCodecs into a constant-frame-rate MP4.
+ * Slower than real time on long clips, but no dropped frames and no tab-throttling issues.
+ * Returns null when this browser can't encode H.264/AAC, so the caller can fall back.
+ */
+async function exportBurnMp4WebCodecs(params: {
+  videoEl: HTMLVideoElement;
+  width: number;
+  height: number;
+  fps: number;
+  range: ExportRange;
+  chunks: readonly Chunk[];
+  template: CaptionTemplate;
+  keywords: KeywordsMap;
+  overlay?: ImageOverlay | null;
+  signal: AbortSignal;
+  onProgress: (progress: ExportProgress) => void;
+}): Promise<{ blob: Blob; mimeType: string } | null> {
+  const { videoEl, width, height, fps, range, chunks, template, keywords, overlay, signal, onProgress } = params;
+  const codec = await pickAvcCodec(width, height, fps);
+  if (!codec) return null;
+
+  const audio = await decodeMediaAudio(videoEl.currentSrc || videoEl.src);
+  const channels = audio ? Math.min(2, audio.numberOfChannels) : 0;
+  const audioConfig: AudioEncoderConfig | null = audio
+    ? { codec: 'mp4a.40.2', sampleRate: audio.sampleRate, numberOfChannels: channels, bitrate: 192_000 }
+    : null;
+  if (audioConfig) {
+    const ok =
+      typeof AudioEncoder !== 'undefined' &&
+      (await AudioEncoder.isConfigSupported(audioConfig).catch(() => ({ supported: false }))).supported;
+    // Can't encode AAC here: let the real-time recorder handle it rather than dropping audio
+    if (!ok) return null;
+  }
+
+  const duration = Math.max(0.1, range.endSec - range.startSec);
+  const totalFrames = Math.max(1, Math.ceil(duration * fps));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Unable to create composite 2D context.');
+
+  const muxer = new Mp4Muxer({
+    target: new Mp4Target(),
+    video: { codec: 'avc', width, height, frameRate: fps },
+    audio: audioConfig ? { codec: 'aac', sampleRate: audioConfig.sampleRate, numberOfChannels: channels } : undefined,
+    fastStart: 'in-memory',
+    firstTimestampBehavior: 'offset',
+  });
+
+  let encError: Error | null = null;
+  const onEncError = (e: unknown) => {
+    encError = e instanceof Error ? e : new Error(String(e));
+  };
+  const videoEncoder = new VideoEncoder({
+    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    error: onEncError,
+  });
+  videoEncoder.configure({ codec, width, height, framerate: fps, bitrate: burnBitrate(width, height, fps), avc: { format: 'avc' } });
+  const audioEncoder = audioConfig
+    ? new AudioEncoder({ output: (chunk, meta) => muxer.addAudioChunk(chunk, meta), error: onEncError })
+    : null;
+  audioEncoder?.configure(audioConfig!);
+
+  const prevTime = videoEl.currentTime;
+  const prevMuted = videoEl.muted;
+  const checkAbort = () => {
+    if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
+    if (encError) throw encError;
+  };
+
+  try {
+    videoEl.pause();
+    videoEl.muted = true;
+
+    // Audio: slice the export range out of the decoded track, encode in 1s blocks
+    if (audio && audioEncoder) {
+      const sr = audio.sampleRate;
+      const startS = Math.floor(range.startSec * sr);
+      const endS = Math.min(audio.length, Math.ceil(range.endSec * sr));
+      const planes = Array.from({ length: channels }, (_, c) => audio.getChannelData(c));
+      for (let s = startS; s < endS; s += sr) {
+        checkAbort();
+        const n = Math.min(sr, endS - s);
+        const data = new Float32Array(n * channels);
+        for (let c = 0; c < channels; c++) data.set(planes[c].subarray(s, s + n), c * n);
+        const ad = new AudioData({
+          format: 'f32-planar',
+          sampleRate: sr,
+          numberOfFrames: n,
+          numberOfChannels: channels,
+          timestamp: Math.round(((s - startS) / sr) * 1_000_000),
+          data,
+        });
+        audioEncoder.encode(ad);
+        ad.close();
+      }
+    }
+
+    const videoDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : Infinity;
+    const frameUs = 1_000_000 / fps;
+    let stalledSeeks = 0;
+    const videoLayer = document.createElement('canvas');
+    videoLayer.width = width;
+    videoLayer.height = height;
+    const videoCtx = videoLayer.getContext('2d');
+    if (!videoCtx) throw new Error('Unable to create video 2D context.');
+    videoCtx.fillStyle = '#000000';
+    videoCtx.fillRect(0, 0, width, height);
+
+    for (let i = 0; i < totalFrames; i++) {
+      checkAbort();
+      const t = range.startSec + i / fps;
+      // Past the end of the clip: hold the last frame while remaining captions finish
+      const seekT = Math.min(t, videoDur - 0.001);
+      // Variable-frame-rate clips (e.g. WhatsApp) or a background tab can leave a seek
+      // unanswered: retry once slightly earlier, then hold the previous frame.
+      const trySeek = async (time: number) => {
+        if (videoEl.error) await reloadVideo(videoEl);
+        return seekVideo(videoEl, time);
+      };
+      const ok = (await trySeek(seekT)) || (await trySeek(Math.max(0, seekT - 0.5 / fps)));
+      stalledSeeks = ok ? 0 : stalledSeeks + 1;
+      if (stalledSeeks >= 3) {
+        throw new Error(
+          `Video seek timed out at ${t.toFixed(2)}s. Keep this tab visible during export, or use Local Editors (FFmpeg).`
+        );
+      }
+
+      // Only refresh the video layer from a good frame, so a failed seek repeats the last one.
+      if (ok && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        const scale = Math.max(width / videoEl.videoWidth, height / videoEl.videoHeight);
+        const dw = videoEl.videoWidth * scale;
+        const dh = videoEl.videoHeight * scale;
+        videoCtx.drawImage(videoEl, (width - dw) / 2, (height - dh) / 2, dw, dh);
+      }
+      ctx.drawImage(videoLayer, 0, 0);
+      renderFrame(ctx, width, height, t, chunks, template, keywords, { clear: false, overlay });
+
+      const frame = new VideoFrame(canvas, { timestamp: Math.round(i * frameUs), duration: Math.round(frameUs) });
+      try {
+        videoEncoder.encode(frame, { keyFrame: i % (fps * 2) === 0 });
+      } finally {
+        frame.close();
+      }
+      onProgress({ currentFrame: i + 1, totalFrames, phase: 'rendering' });
+      if (videoEncoder.encodeQueueSize > 8) await videoEncoder.flush();
+    }
+
+    onProgress({ currentFrame: totalFrames, totalFrames, phase: 'finalizing' });
+    await videoEncoder.flush();
+    await audioEncoder?.flush();
+    checkAbort();
+    muxer.finalize();
+    return { blob: new Blob([muxer.target.buffer], { type: 'video/mp4' }), mimeType: 'video/mp4' };
+  } finally {
+    if (videoEncoder.state !== 'closed') videoEncoder.close();
+    if (audioEncoder && audioEncoder.state !== 'closed') audioEncoder.close();
+    videoEl.muted = prevMuted;
+    videoEl.currentTime = prevTime;
+  }
+}
+
 /**
  * Tier 2: Real-time composite burn-into-video using canvas.captureStream + MediaRecorder.
  * Prioritizes MP4 (H.264 High/Main L4.2 + AAC) for DaVinci Resolve / NLE compatibility,
@@ -343,14 +595,23 @@ export async function exportBurnIntoVideo(params: {
   chunks: readonly Chunk[];
   template: CaptionTemplate;
   keywords: KeywordsMap;
+  overlay?: ImageOverlay | null;
   signal: AbortSignal;
   onProgress: (progress: ExportProgress) => void;
 }): Promise<{ blob: Blob; mimeType: string }> {
-  const { videoEl, width, height, fps, range, chunks, template, keywords, signal, onProgress } = params;
+  const { videoEl, width, height, fps, range, chunks, template, keywords, overlay, signal, onProgress } = params;
+  if (videoEl.error) await reloadVideo(videoEl);
+  if (videoEl.error) {
+    throw new Error('Loaded video cannot be decoded by this browser. Try Local Editors (.zip + FFmpeg) instead.');
+  }
+  const hq = await exportBurnMp4WebCodecs(params);
+  if (hq) return hq;
+
   if (typeof MediaRecorder === 'undefined') {
     throw new Error('MediaRecorder is not supported in this browser.');
   }
 
+  if (videoEl.error) await reloadVideo(videoEl);
   if (videoEl.error) {
     throw new Error('Loaded video cannot be decoded by this browser. Try Local Editors (.zip + FFmpeg) instead.');
   }
@@ -387,7 +648,7 @@ export async function exportBurnIntoVideo(params: {
       ctx.drawImage(videoEl, (width - dw) / 2, (height - dh) / 2, dw, dh);
     }
 
-    renderFrame(ctx, width, height, t, chunks, template, keywords, { clear: false });
+    renderFrame(ctx, width, height, t, chunks, template, keywords, { clear: false, overlay });
   };
 
   try {

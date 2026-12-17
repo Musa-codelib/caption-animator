@@ -7,7 +7,9 @@ import {
   Play,
   Repeat,
   RotateCcw,
+  Scissors,
   ShieldCheck,
+  X,
 } from 'lucide-react';
 import {
   autoPickKeywords,
@@ -18,18 +20,19 @@ import {
   KeywordsMap,
   normalize,
   parseTranscriptInput,
-  toBareWord,
+  editWordText,
+  remapChunkOverrides,
+  setWordTiming,
   Word,
-  containsArabicScript,
+  wordsToRawInput,
 } from './engine/core';
 import {
-  ARABIC_MIXED_DEMO_RAW,
   ASPECT_RATIOS,
   AspectRatioOption,
   ENGLISH_DEMO_RAW,
 } from './engine/demos';
-import { renderFrame } from './engine/draw';
-import { LayoutSelfTestReport, runLayoutSelfTest } from './engine/layout';
+import { ImageOverlay, overlayRect, renderFrame } from './engine/draw';
+import { LayoutSelfTestReport, layoutChunk, runLayoutSelfTest } from './engine/layout';
 import { getCaptionState } from './engine/state';
 import {
   CaptionTemplate,
@@ -38,9 +41,28 @@ import {
   PRESET_TEMPLATES,
 } from './engine/templates';
 import { ExportDialog } from './ui/ExportDialog';
-import { ensureCaptionFontsLoaded, loadTemplateFonts } from './ui/fonts';
+import { ensureCaptionFontsLoaded, loadTemplateFonts, snapFontWeight } from './ui/fonts';
 import { LeftPanel } from './ui/LeftPanel';
 import { RightPanel } from './ui/RightPanel';
+
+// Letters Urdu uses but Arabic does not (ٹ ڈ ڑ ں ھ ہ ے ۓ).
+const URDU_ONLY_RE = /[\u0679\u0688\u0691\u06BA\u06BE\u06C1\u06D2\u06D3]/;
+const URDU_FONT = 'Noto Nastaliq Urdu';
+const NASTALIQ_FONTS = new Set([URDU_FONT, 'Gulzar']);
+
+function isUrduText(words: readonly { text: string }[]): boolean {
+  return words.some((w) => URDU_ONLY_RE.test(w.text));
+}
+
+/** Urdu needs a Nastaliq font; Naskh (Arabic-style) fonts read as Arabic to Urdu viewers. */
+function withUrduFont(template: CaptionTemplate, words: readonly Word[]): CaptionTemplate {
+  if (!isUrduText(words) || NASTALIQ_FONTS.has(template.fontRtl)) return template;
+  return {
+    ...template,
+    fontRtl: URDU_FONT,
+    fontRtlWeight: snapFontWeight(URDU_FONT, template.fontRtlWeight, 'rtl'),
+  };
+}
 
 const STORAGE_KEY = 'caption_animator_state_v1';
 
@@ -148,6 +170,8 @@ export default function App() {
   const [exportOpen, setExportOpen] = useState(false);
 
   // Media state
+  // Logo/image on every frame (preview + export). Not saved to localStorage: images can be large.
+  const [overlay, setOverlay] = useState<(ImageOverlay & { name: string }) | null>(null);
   const [mediaInfo, setMediaInfo] = useState<{
     name: string;
     kind: 'audio' | 'video';
@@ -155,8 +179,11 @@ export default function App() {
     duration: number;
   } | null>(null);
   const [showVideoBehind, setShowVideoBehind] = useState(true);
+  // Trim (In/Out points) in media time; null = whole clip.
+  const [trim, setTrim] = useState<{ start: number; end: number } | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wordHistoryKeysRef = useRef({ undo: () => {}, redo: () => {} });
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -203,6 +230,19 @@ export default function App() {
     }
     return Math.max(1, captionEnd);
   }, [transcriptDuration, effectiveTemplate.holdSec, mediaInfo]);
+
+  const playStart = trim?.start ?? 0;
+  const playEnd = trim ? Math.min(trim.end, totalDuration) : totalDuration;
+
+  const MIN_TRIM = 0.1;
+  const setTrimIn = (t: number) => {
+    const end = trim?.end ?? totalDuration;
+    if (t < end - MIN_TRIM) setTrim({ start: Math.max(0, t), end });
+  };
+  const setTrimOut = (t: number) => {
+    const start = trim?.start ?? 0;
+    if (t > start + MIN_TRIM) setTrim({ start, end: Math.min(totalDuration, t) });
+  };
 
   const currentState = useMemo(
     () => getCaptionState(currentTime, chunks, effectiveTemplate),
@@ -305,6 +345,7 @@ export default function App() {
       renderFrame(ctx, W, H, t, chunks, effectiveTemplate, effectiveKeywords, {
         clear: true,
         showLayoutBoxes,
+        overlay,
       });
     },
     [
@@ -314,6 +355,7 @@ export default function App() {
       effectiveTemplate,
       effectiveKeywords,
       showLayoutBoxes,
+      overlay,
     ]
   );
 
@@ -321,6 +363,146 @@ export default function App() {
   useEffect(() => {
     drawFrameAt(timeRef.current);
   }, [drawFrameAt, fontsReady, currentTime]);
+
+  // Canva-style drag: grab the visible caption block on the preview and move it.
+  type CaptionBox = { left: number; top: number; right: number; bottom: number };
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startXFrac: number;
+    startYFrac: number;
+    chunkId: string;
+    kind: 'caption' | 'logo';
+  } | null>(null);
+  const [captionBox, setCaptionBox] = useState<CaptionBox | null>(null);
+  const [isDraggingCaption, setIsDraggingCaption] = useState(false);
+  const [snapGuides, setSnapGuides] = useState({ x: false, y: false });
+
+  const toCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * aspectRatio.width,
+      y: ((e.clientY - rect.top) / rect.height) * aspectRatio.height,
+    };
+  };
+
+  const measureCaption = () => {
+    const ctx = canvasRef.current?.getContext('2d');
+    if (!ctx || !currentState) return null;
+    const layout = layoutChunk(
+      ctx,
+      aspectRatio.width,
+      aspectRatio.height,
+      currentState.chunk,
+      effectiveTemplate,
+      effectiveKeywords
+    );
+    if (layout.words.length === 0) return null;
+    const pad = layout.fontSize * 0.15;
+    return {
+      layout,
+      box: {
+        left: Math.min(...layout.words.map((w) => w.cx - w.reservedW / 2)) - pad,
+        right: Math.max(...layout.words.map((w) => w.cx + w.reservedW / 2)) + pad,
+        top: layout.blockTop - pad,
+        bottom: layout.blockBottom + pad,
+      },
+    };
+  };
+
+  const hitsBox = (b: CaptionBox, p: { x: number; y: number }) =>
+    p.x >= b.left && p.x <= b.right && p.y >= b.top && p.y <= b.bottom;
+
+  const measureLogo = (): CaptionBox | null => {
+    if (!overlay) return null;
+    const r = overlayRect(aspectRatio.width, aspectRatio.height, overlay);
+    return { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
+  };
+
+  const handleCaptionPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0) return;
+    const m = measureCaption();
+    const p = toCanvasPoint(e);
+    if (!m || !currentState || !hitsBox(m.box, p)) {
+      // Captions draw over the logo, so the logo is only grabbed where no caption is hit.
+      const lb = measureLogo();
+      if (!lb || !hitsBox(lb, p)) return;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      dragRef.current = {
+        pointerId: e.pointerId,
+        startX: p.x,
+        startY: p.y,
+        startXFrac: (lb.left + lb.right) / 2 / aspectRatio.width,
+        startYFrac: (lb.top + lb.bottom) / 2 / aspectRatio.height,
+        chunkId: '',
+        kind: 'logo',
+      };
+      setCaptionBox(lb);
+      setIsDraggingCaption(true);
+      return;
+    }
+    e.currentTarget.setPointerCapture(e.pointerId);
+    // Start from the rendered (clamped) centre so the caption never jumps on grab.
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: p.x,
+      startY: p.y,
+      startXFrac: m.layout.centerX / aspectRatio.width,
+      startYFrac: m.layout.centerY / aspectRatio.height,
+      chunkId: currentState.chunk.id,
+      kind: 'caption',
+    };
+    setCaptionBox(m.box);
+    setIsDraggingCaption(true);
+  };
+
+  const handleCaptionPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const p = toCanvasPoint(e);
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) {
+      const m = measureCaption();
+      const lb = measureLogo();
+      setCaptionBox(m && hitsBox(m.box, p) ? m.box : lb && hitsBox(lb, p) ? lb : null);
+      return;
+    }
+    const SNAP = 0.015;
+    const round = (v: number) => Math.round(Math.min(1, Math.max(0, v)) * 1000) / 1000;
+    let xFrac = round(drag.startXFrac + (p.x - drag.startX) / aspectRatio.width);
+    let yFrac = round(drag.startYFrac + (p.y - drag.startY) / aspectRatio.height);
+    const snapX = !e.altKey && Math.abs(xFrac - 0.5) < SNAP;
+    const snapY = !e.altKey && Math.abs(yFrac - 0.5) < SNAP;
+    if (snapX) xFrac = 0.5;
+    if (snapY) yFrac = 0.5;
+    setSnapGuides({ x: snapX, y: snapY });
+    if (drag.kind === 'logo') {
+      setOverlay((prev) => (prev ? { ...prev, xFrac, yFrac } : prev));
+      return;
+    }
+    setTemplate((prev) =>
+      positionScope === 'chunk'
+        ? {
+            ...prev,
+            chunkPositions: { ...(prev.chunkPositions ?? {}), [drag.chunkId]: { xFrac, yFrac } },
+          }
+        : { ...prev, xFrac, yFrac }
+    );
+    setSelfTestReport(null);
+  };
+
+  const endCaptionDrag = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (dragRef.current?.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    setIsDraggingCaption(false);
+    setSnapGuides({ x: false, y: false });
+  };
+
+  // Keep the selection outline glued to the caption while it moves or re-lays out.
+  useEffect(() => {
+    if (!isDraggingCaption) return;
+    setCaptionBox(dragRef.current?.kind === 'logo' ? measureLogo() : (measureCaption()?.box ?? null));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveTemplate, overlay, isDraggingCaption]);
 
   const getActiveMediaElement = useCallback((): HTMLMediaElement | null => {
     if (!mediaInfo?.url) return null;
@@ -345,15 +527,15 @@ export default function App() {
   const togglePlay = useCallback(() => {
     setIsPlaying((prev) => {
       const next = !prev;
-      if (next && timeRef.current >= totalDuration - 0.02) {
-        timeRef.current = 0;
-        setCurrentTime(0);
+      if (next && (timeRef.current >= playEnd - 0.02 || timeRef.current < playStart)) {
+        timeRef.current = playStart;
+        setCurrentTime(playStart);
         const media = getActiveMediaElement();
-        if (media) media.currentTime = 0;
+        if (media) media.currentTime = playStart;
       }
       return next;
     });
-  }, [totalDuration, getActiveMediaElement]);
+  }, [playStart, playEnd, getActiveMediaElement]);
 
   // Sync media element playback state & speed
   useEffect(() => {
@@ -386,22 +568,28 @@ export default function App() {
 
       if (media && !media.paused) {
         nextT = media.currentTime;
-        if (!loop && nextT >= totalDuration) {
-          media.pause();
-          nextT = totalDuration;
-          timeRef.current = nextT;
-          setCurrentTime(nextT);
-          drawFrameAt(nextT);
-          setIsPlaying(false);
-          return;
+        if (nextT >= playEnd && (trim || !loop)) {
+          if (loop) {
+            // Native media.loop only wraps at the file end, so wrap the trim ourselves.
+            media.currentTime = playStart;
+            nextT = playStart;
+          } else {
+            media.pause();
+            nextT = playEnd;
+            timeRef.current = nextT;
+            setCurrentTime(nextT);
+            drawFrameAt(nextT);
+            setIsPlaying(false);
+            return;
+          }
         }
       } else if (!media) {
         nextT += dt * playbackSpeed;
-        if (nextT >= totalDuration) {
+        if (nextT >= playEnd) {
           if (loop) {
-            nextT = 0;
+            nextT = playStart;
           } else {
-            nextT = totalDuration;
+            nextT = playEnd;
             timeRef.current = nextT;
             setCurrentTime(nextT);
             drawFrameAt(nextT);
@@ -419,7 +607,7 @@ export default function App() {
 
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, playbackSpeed, loop, totalDuration, getActiveMediaElement, drawFrameAt]);
+  }, [isPlaying, playbackSpeed, loop, trim, playStart, playEnd, getActiveMediaElement, drawFrameAt]);
 
   // Keyboard shortcuts: Space = play/pause, Left/Right = step 1 frame, Shift+Left/Right = 1s
   useEffect(() => {
@@ -435,7 +623,11 @@ export default function App() {
         return;
       }
 
-      if (e.code === 'Space') {
+      if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyZ' || e.code === 'KeyY')) {
+        e.preventDefault();
+        if (e.code === 'KeyY' || e.shiftKey) wordHistoryKeysRef.current.redo();
+        else wordHistoryKeysRef.current.undo();
+      } else if (e.code === 'Space') {
         e.preventDefault();
         togglePlay();
       } else if (e.code === 'ArrowLeft') {
@@ -448,12 +640,18 @@ export default function App() {
         setIsPlaying(false);
         const delta = e.shiftKey ? 1 : 1 / previewFps;
         seekTo(timeRef.current + delta);
+      } else if (e.code === 'KeyI' && !e.ctrlKey && !e.metaKey) {
+        setTrimIn(timeRef.current);
+      } else if (e.code === 'KeyO' && !e.ctrlKey && !e.metaKey) {
+        setTrimOut(timeRef.current);
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [togglePlay, seekTo, previewFps]);
+    // setTrimIn/Out read trim + totalDuration
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [togglePlay, seekTo, previewFps, trim, totalDuration]);
 
   // Clean up object URLs only when the URL actually changes or unmounts
   useEffect(() => {
@@ -479,20 +677,6 @@ export default function App() {
     return () => ro.disconnect();
   }, []);
 
-  const loadDemo = (raw: typeof ENGLISH_DEMO_RAW) => {
-    const norm = normalize(raw);
-    const nextChunks = chunk(norm.words, chunkOptions);
-    const nextKeywords = autoPickKeywords(nextChunks, 'underline', '#F59E0B', true);
-    setWords(norm.words);
-    setRawInput(JSON.stringify(raw, null, 2));
-    setApproximateTimings(false);
-    setInputError(null);
-    setKeywords(nextKeywords);
-    setSelfTestReport(null);
-    setIsPlaying(false);
-    seekTo(0);
-  };
-
   const handleApplyRawInput = (text: string) => {
     try {
       const res = parseTranscriptInput(text);
@@ -503,6 +687,8 @@ export default function App() {
       const nextChunks = chunk(res.transcript.words, chunkOptions);
       const nextKeywords = autoPickKeywords(nextChunks, 'underline', '#F59E0B', true);
       setWords(res.transcript.words);
+      setTemplate((prev) => withUrduFont(prev, res.transcript.words));
+      clearWordHistory();
       setApproximateTimings(res.approximateTimings);
       setKeywords(nextKeywords);
       setInputError(null);
@@ -515,7 +701,7 @@ export default function App() {
   };
 
   const handleSelectPreset = (preset: CaptionTemplate) => {
-    const cloned = cloneTemplate(preset);
+    const cloned = withUrduFont(cloneTemplate(preset), words);
     setTemplate(cloned);
     setChunkOptions((prev) => ({ ...prev, maxWords: cloned.maxWords }));
     setSelfTestReport(null);
@@ -558,21 +744,60 @@ export default function App() {
     setKeywords(picked);
   };
 
-  const handleUpdateWordText = (wordId: string, newText: string) => {
-    setWords((prev) =>
-      prev.map((w) =>
-        w.id === wordId
-          ? {
-              ...w,
-              text: newText,
-              bare: toBareWord(newText),
-              rtl: containsArabicScript(newText),
-            }
-          : w
-      )
-    );
-    setSelfTestReport(null);
+  // Undo/redo for word fixes (spelling, split, delete, timing). Cleared when a new transcript loads.
+  const historyRef = useRef<{ past: Word[][]; future: Word[][] }>({ past: [], future: [] });
+  const [, setHistoryVersion] = useState(0);
+  const canUndo = historyRef.current.past.length > 0;
+  const canRedo = historyRef.current.future.length > 0;
+
+  const clearWordHistory = () => {
+    historyRef.current = { past: [], future: [] };
+    setHistoryVersion((v) => v + 1);
   };
+
+  const applyWords = (next: Word[]) => {
+    const nextChunks = chunk(next, chunkOptions);
+    // Per-chunk positions follow their words, not the chunk's index.
+    setTemplate((prev) => ({
+      ...prev,
+      chunkPositions: remapChunkOverrides(chunks, nextChunks, prev.chunkPositions),
+    }));
+    setWords(next);
+    // Keep the transcript box in sync so "Apply Transcript" doesn't undo fixes.
+    setRawInput(wordsToRawInput(next));
+    setSelfTestReport(null);
+    setHistoryVersion((v) => v + 1);
+  };
+
+  const handleEditWord = (wordId: string, newText: string, start: number, end: number) => {
+    const old = words.find((w) => w.id === wordId);
+    if (!old) return;
+    const retimed = setWordTiming(words, wordId, start, end);
+    if (retimed === words && newText.trim() === old.text) return; // nothing changed
+    const next = editWordText(retimed, wordId, newText);
+    const h = historyRef.current;
+    h.past.push(words);
+    if (h.past.length > 100) h.past.shift();
+    h.future = [];
+    applyWords(next);
+  };
+
+  const undoWordEdit = () => {
+    const h = historyRef.current;
+    const prev = h.past.pop();
+    if (!prev) return;
+    h.future.push(words);
+    applyWords(prev);
+  };
+
+  const redoWordEdit = () => {
+    const h = historyRef.current;
+    const next = h.future.pop();
+    if (!next) return;
+    h.past.push(words);
+    applyWords(next);
+  };
+  wordHistoryKeysRef.current = { undo: undoWordEdit, redo: redoWordEdit };
 
   const handleUploadMedia = (file: File) => {
     if (mediaInfo?.url) URL.revokeObjectURL(mediaInfo.url);
@@ -580,12 +805,14 @@ export default function App() {
     const kind: 'audio' | 'video' = file.type.startsWith('video/') ? 'video' : 'audio';
     setIsPlaying(false);
     setMediaInfo({ name: file.name, kind, url, duration: 0 });
+    setTrim(null);
     seekTo(0);
   };
 
   const handleClearMedia = () => {
     setIsPlaying(false);
     setMediaInfo(null);
+    setTrim(null);
   };
 
   const handleRunSelfTest = async () => {
@@ -619,6 +846,7 @@ export default function App() {
     localStorage.removeItem(STORAGE_KEY);
     const fresh = buildDefaultState();
     setWords(fresh.words);
+    clearWordHistory();
     setRawInput(fresh.rawInput);
     setApproximateTimings(false);
     setInputError(null);
@@ -630,6 +858,7 @@ export default function App() {
     setScribbleAnimationsEnabled(fresh.scribbleAnimationsEnabled);
     setSelfTestReport(null);
     setMediaInfo(null);
+    setTrim(null);
     setIsPlaying(false);
     seekTo(0);
   };
@@ -705,8 +934,6 @@ export default function App() {
           onApplyRawInput={handleApplyRawInput}
           inputError={inputError}
           approximateTimings={approximateTimings}
-          onLoadEnglishDemo={() => loadDemo(ENGLISH_DEMO_RAW)}
-          onLoadArabicDemo={() => loadDemo(ARABIC_MIXED_DEMO_RAW)}
           aspectRatio={aspectRatio}
           onAspectRatioChange={(ar) => {
             setAspectRatio(ar);
@@ -735,15 +962,21 @@ export default function App() {
           onAutoPickKeywords={handleAutoPickKeywords}
           onClearKeywords={() => setKeywords({})}
           onSetWordKeyword={handleSetWordKeyword}
-          onUpdateWordText={handleUpdateWordText}
+          onEditWord={handleEditWord}
+          onUndoWordEdit={undoWordEdit}
+          onRedoWordEdit={redoWordEdit}
+          canUndoWordEdit={canUndo}
+          canRedoWordEdit={canRedo}
           activeWordId={activeWordId}
           onSeek={(t) => {
             setIsPlaying(false);
             seekTo(t);
           }}
-          mediaInfo={mediaInfo ? { name: mediaInfo.name, kind: mediaInfo.kind } : null}
+          mediaInfo={mediaInfo ? { name: mediaInfo.name, kind: mediaInfo.kind, url: mediaInfo.url } : null}
           onUploadMedia={handleUploadMedia}
           onClearMedia={handleClearMedia}
+          logo={overlay}
+          onLogoChange={setOverlay}
           showVideoBehind={showVideoBehind}
           onShowVideoBehindChange={setShowVideoBehind}
         />
@@ -801,8 +1034,36 @@ export default function App() {
                 ref={canvasRef}
                 width={aspectRatio.width}
                 height={aspectRatio.height}
-                className="relative z-10 w-full h-full object-contain block pointer-events-none"
+                onPointerDown={handleCaptionPointerDown}
+                onPointerMove={handleCaptionPointerMove}
+                onPointerUp={endCaptionDrag}
+                onPointerCancel={endCaptionDrag}
+                onPointerLeave={() => {
+                  if (!dragRef.current) setCaptionBox(null);
+                }}
+                style={{
+                  cursor: isDraggingCaption ? 'grabbing' : captionBox ? 'grab' : 'default',
+                  touchAction: captionBox ? 'none' : 'auto',
+                }}
+                className="relative z-10 w-full h-full object-contain block"
               />
+              {captionBox && (
+                <div
+                  className="absolute z-20 pointer-events-none rounded-sm border-2 border-amber-400/80"
+                  style={{
+                    left: `${(captionBox.left / aspectRatio.width) * 100}%`,
+                    top: `${(captionBox.top / aspectRatio.height) * 100}%`,
+                    width: `${((captionBox.right - captionBox.left) / aspectRatio.width) * 100}%`,
+                    height: `${((captionBox.bottom - captionBox.top) / aspectRatio.height) * 100}%`,
+                  }}
+                />
+              )}
+              {snapGuides.x && (
+                <div className="absolute z-20 pointer-events-none inset-y-0 left-1/2 border-l border-dashed border-fuchsia-400" />
+              )}
+              {snapGuides.y && (
+                <div className="absolute z-20 pointer-events-none inset-x-0 top-1/2 border-t border-dashed border-fuchsia-400" />
+              )}
               </div>
             </div>
           </div>
@@ -845,19 +1106,31 @@ export default function App() {
                 </button>
               </div>
 
-              <input
-                type="range"
-                min={0}
-                max={totalDuration}
-                step={0.01}
-                value={Math.min(currentTime, totalDuration)}
-                onChange={(e) => {
-                  setIsPlaying(false);
-                  seekTo(Number(e.target.value));
-                }}
-                className="flex-1 min-w-[120px]"
-                aria-label="Timeline scrubber"
-              />
+              <div className="relative flex-1 min-w-[120px] flex items-center">
+                <input
+                  type="range"
+                  min={0}
+                  max={totalDuration}
+                  step={0.01}
+                  value={Math.min(currentTime, totalDuration)}
+                  onChange={(e) => {
+                    setIsPlaying(false);
+                    seekTo(Number(e.target.value));
+                  }}
+                  className="w-full"
+                  aria-label="Timeline scrubber"
+                />
+                {trim && (
+                  <div
+                    className="absolute -bottom-1.5 h-1 rounded bg-amber-400/70 pointer-events-none"
+                    style={{
+                      left: `${(playStart / totalDuration) * 100}%`,
+                      width: `${((playEnd - playStart) / totalDuration) * 100}%`,
+                    }}
+                    aria-hidden="true"
+                  />
+                )}
+              </div>
 
               <div className="font-mono-tabular text-xs text-slate-300 whitespace-nowrap shrink-0">
                 {formatTimecode(currentTime)}{' '}
@@ -902,6 +1175,43 @@ export default function App() {
               </select>
             </div>
 
+            {/* Trim */}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Scissors className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
+              <span className="font-medium text-slate-300">Trim</span>
+              <button
+                type="button"
+                onClick={() => setTrimIn(currentTime)}
+                className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition-colors"
+                title="Cut everything before the playhead (I)"
+              >
+                Set start here
+              </button>
+              <button
+                type="button"
+                onClick={() => setTrimOut(currentTime)}
+                className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition-colors"
+                title="Cut everything after the playhead (O)"
+              >
+                Set end here
+              </button>
+              <span className="font-mono-tabular text-slate-400">
+                {formatTimecode(playStart)} → {formatTimecode(playEnd)}
+                <span className="text-slate-500"> ({(playEnd - playStart).toFixed(2)}s)</span>
+              </span>
+              {trim && (
+                <button
+                  type="button"
+                  onClick={() => setTrim(null)}
+                  className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
+                  title="Remove trim"
+                  aria-label="Remove trim"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
             {/* Developer Layout Verification Bar */}
             <div className="pt-2 border-t border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-4">
@@ -926,7 +1236,7 @@ export default function App() {
               </div>
 
               <div className="text-[11px] text-slate-500 whitespace-nowrap">
-                Space: Play/Pause · ←/→: 1 frame · Shift+←/→: 1s
+                Space: Play/Pause · ←/→: 1 frame · Shift+←/→: 1s · I/O: trim start/end
               </div>
             </div>
 
@@ -1000,10 +1310,12 @@ export default function App() {
         onClose={() => setExportOpen(false)}
         aspectRatio={aspectRatio}
         chunks={chunks}
-        duration={totalDuration}
+        fullRange={{ startSec: playStart, endSec: playEnd }}
+        trimmed={trim !== null}
         currentChunk={currentState?.chunk ?? null}
         template={effectiveTemplate}
         keywords={effectiveKeywords}
+        overlay={overlay}
         videoEl={videoRef.current}
         hasVideo={mediaInfo?.kind === 'video'}
         mediaName={mediaInfo?.name ?? null}
