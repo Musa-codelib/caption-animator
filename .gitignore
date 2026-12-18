@@ -9,7 +9,6 @@ coverage/
 .aistudio/
 *.tempmedia
 Thumbs.db
-.npmrc
 
 # Public assets (for production deployments)
 # Commented out for README screenshot
